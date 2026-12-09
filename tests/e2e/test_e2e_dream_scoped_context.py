@@ -11,6 +11,7 @@ ADR-0013 (Proposed); wording changes in the feature file are the review surface:
     provider.dream_proposals() -> list[dict]   # {"id", "target": "USER.md", "text", "status"}
     provider.approve_dream_proposal(id)        # the only path that writes USER.md
     provider.dream_context() -> str            # maintained context for the session's scope
+    provider.dream_runs() -> list[dict]        # {"stored": [...], "rejected": [{"text", "reason", ...}]}
     provider.handle_tool_call("relatedb_as_of", {"slot": "dream/<scope>/<topic>", "on": ...})
 
 The language model is scripted through the fake Hermes context from the
@@ -124,6 +125,11 @@ def _day_iso(day):
 @given(parsers.parse('a Dream Mode run that recorded the decision "{text}" in project "{project}"'))
 def run_recorded_decision(world, text, project):
     _run_pass(world, [_decision(text, project)])
+
+
+@given(parsers.parse('a Dream Mode run in which the model proposes the decision "{text}" with no project'))
+def run_decision_without_project(world, text):
+    _run_pass(world, [_decision(text, None)])
 
 
 @given(parsers.parse('a Dream Mode run on {day:d} March that recorded the decision "{text}" in project "{project}"'))
@@ -242,6 +248,14 @@ def no_proposal_mentions(world, text):
     proposals = _admin(world).dream_proposals()
     assert all(text not in p["text"] for p in proposals)
     assert not _user_md(world).exists() or text not in _user_md(world).read_text(encoding="utf-8")
+
+
+@then(parsers.parse('the run history records "{text}" as rejected with reason "{reason}"'))
+def history_records_rejection(world, text, reason):
+    runs = _admin(world).dream_runs()
+    rejected = [item for run in runs for item in run["rejected"]]
+    assert any(item["text"] == text and item["reason"] == reason for item in rejected)
+    assert all(text != item["text"] for run in runs for item in run["stored"])
 
 
 @then(parsers.parse('one USER.md proposal contains "{text}"'))

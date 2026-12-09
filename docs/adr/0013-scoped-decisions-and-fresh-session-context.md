@@ -15,7 +15,7 @@ The scenarios in `tests/e2e/features/dream_scoped_context.feature` (tagged `@pen
 
 **Scope representation.** A scope is a short string such as `project-a`. Decisions are facts in the slot `dream/<scope>/<topic>`, so the existing bitemporal supersession (ADR-0001) gives "latest wins within a scope" and keeps the earlier decision readable through `relatedb_as_of`. Durable personal preferences have no scope and are never stored under `dream/`.
 
-**Scope detection.** The session declares its scope through metadata: `provider.initialize(..., project="<scope>")`. There is no automatic project detection in v1: the plugin uses only project context Hermes already provides reliably. During a Dream Mode pass the model proposes a scope per observation (`null` for a personal preference), and the proposal is trusted in this phase: the model's scope is used as given. The requester asked for no automatic detection, so validating the proposal against session metadata, or dropping model-proposed scope in favour of metadata only, is the main open question below.
+**Scope detection.** The session declares its scope through metadata: `provider.initialize(..., project="<scope>")`. There is no automatic project detection in v1: the plugin uses only project context Hermes already provides reliably. During a Dream Mode pass the model proposes a scope per observation (`null` for a personal preference), and the proposal is trusted in this phase: the model's scope is used as given. Version 1 trusts the scope the model names. A `decision` observation whose scope is null or missing is rejected: it is not stored, never recalled in any session (scoped or unscoped), never proposed for `USER.md`, and never treated as a global fact. The rejection is recorded in the run history, which `provider.dream_runs()` lists as one entry per pass with `stored` and `rejected` observations; each rejected entry carries its `text` and a `reason`, here `scope_missing`. A `preference` with a null scope stays valid, because personal preferences are unscoped by design. Validating the model's scope against trusted episode metadata, holding back decisions whose metadata is missing or conflicts, and review and approval of held-back decisions are deferred to the strict provenance mode in #68.
 
 **Bitemporal stamps.** Dream Mode derives `valid_from` and `recorded_at` of a decision from the source episode that the observation cites (here the newest episode not yet consolidated), never from the wall clock. A later decision in the same slot therefore closes the earlier one at its own `valid_from`, and `relatedb_as_of` answers "what held on 3 March". Re-reading an already consolidated episode produces no new fact.
 
@@ -32,9 +32,9 @@ The scenarios in `tests/e2e/features/dream_scoped_context.feature` (tagged `@pen
 ## Open questions
 
 - Can the user correct a scope after the fact (move a decision to another project), and through which surface (CLI, tool, or editing the proposal)?
-- Is `project=` metadata available from Hermes at `initialize`, or must scope be inferred from the working directory?
+- Is `project=` metadata available from Hermes at `initialize`, or must scope be inferred from the working directory? This matters most for the strict provenance mode in #68, which needs trusted metadata to validate scope against.
 - Should the default budget count characters or tokens?
-- Should the model's scope be validated against session metadata, or replaced by it (the requester wants no automatic project detection in v1), and what counts as a known scope?
+- Validating the model's scope against trusted episode metadata, with held-back decisions and review, is tracked in #68 (strict provenance mode for project scope).
 - Are `USER.md` proposals deduplicated against facts already in `USER.md`, and by what comparison?
 
 ## Consequences
@@ -42,4 +42,5 @@ The scenarios in `tests/e2e/features/dream_scoped_context.feature` (tagged `@pen
 - Reuses bitemporal slots instead of a new schema, so history and audit come for free.
 - The scenarios pin seam names (`dream.register`, `dream_proposals`, `approve_dream_proposal`, `dream_context`, `project=`); if review changes them, the step module changes with them.
 - Recall formatting changes only for `dream/` facts (no `replaces=` annotation); the scenarios 'latest decision' and 'fresh session' assert the superseded text is absent from the whole recalled block.
+- Because v1 trusts the model's scope, a decision filed under a wrong project is recalled in that wrong project until #68 lands; a decision with no project is rejected and recorded rather than guessed.
 - Unresolved scope detection means early implementations may need an explicit `project=` and fall back to unscoped recall.

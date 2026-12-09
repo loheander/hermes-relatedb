@@ -28,6 +28,16 @@ Feature: Scoped decisions and fresh-session context (Dream Mode, Phase 2a)
     Then no USER.md proposal mentions "PostgreSQL"
 
   @pending_59
+  Scenario: A decision for which the model names no project is rejected and never recalled
+    Given a Dream Mode run in which the model proposes the decision "Billing uses PostgreSQL 16" with no project
+    Then the run history records "Billing uses PostgreSQL 16" as rejected with reason "scope_missing"
+    When a fresh session with no project asks "Which database does billing use?"
+    And a fresh session in project "project-a" asks "Which database does billing use?"
+    Then the answer with no project does not contain "Billing uses PostgreSQL 16"
+    And the answer in project "project-a" does not contain "Billing uses PostgreSQL 16"
+    And no USER.md proposal mentions "PostgreSQL"
+
+  @pending_59
   Scenario: A durable preference is proposed and USER.md is untouched until approval
     Given a USER.md containing "Name: Lo"
     And a Dream Mode run that observed the durable preference "Prefers concise answers without preamble"
@@ -44,9 +54,12 @@ Feature: Scoped decisions and fresh-session context (Dream Mode, Phase 2a)
     And a Dream Mode run that observed the durable preference "Prefers concise answers without preamble"
     And the user approves that proposal
     When a fresh session in project "project-a" asks "Which database does billing use?"
+    And a fresh session with no project asks "Which database does billing use?"
     Then the answer in project "project-a" contains "Billing uses PostgreSQL 16"
     And the answer in project "project-a" contains "Prefers concise answers without preamble"
     And the answer in project "project-a" does not contain "Billing uses MySQL"
+    And the answer with no project does not contain "Billing uses PostgreSQL 16"
+    And the answer with no project does not contain "Billing uses MySQL"
 
   @pending_59
   Scenario: The later decision in a scope wins and the earlier one stays in history

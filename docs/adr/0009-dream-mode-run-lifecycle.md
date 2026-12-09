@@ -35,7 +35,7 @@ The checkpoint is the `(at, id)` position of the last episode of the last comple
 
 ### DreamRun schema
 
-`(:DreamRun {id, startedAt, finishedAt, mode, dryRun, outcome, checkpointBefore, checkpointAfter, episodes, proposals, applied, rejected, failures})`, linked `(:DreamRun)-[:PROCESSED]->(:Episode)`. `mode` is `scheduled` or `manual`; `outcome` is `completed`, `skipped` or `failed`. The list-valued fields are JSON-encoded strings because the store holds scalar properties. Applied facts carry `(:Fact)-[:PROPOSED_BY]->(:DreamRun)`; their provenance still reaches the source episodes through `FROM`.
+`(:DreamRun {id, startedAt, finishedAt, mode, dryRun, outcome, checkpointBefore, checkpointAfter, episodes, proposals, applied, rejected, failures})`, linked `(:DreamRun)-[:PROCESSED]->(:Episode)`. `mode` is `scheduled` or `manual`; `outcome` is `completed`, `skipped`, `failed` or `refused`. A run is `refused` when it stops before any model call for a reason other than an empty batch, such as an unset or unguaranteed model route (ADR-0010); a refused run, like a failed one, applies nothing and leaves the checkpoint where it was. A run refused because the store is busy is the exception: it cannot write, so it leaves no record. The list-valued fields are JSON-encoded strings because the store holds scalar properties. Applied facts carry `(:Fact)-[:PROPOSED_BY]->(:DreamRun)`; their provenance still reaches the source episodes through `FROM`.
 
 ### Closed proposal schema
 

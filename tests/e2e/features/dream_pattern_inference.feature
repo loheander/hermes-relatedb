@@ -34,12 +34,48 @@ Feature: Pattern inference across conversations (Dream Mode, Phase 2b)
     Then no pattern is proposed
 
   @pending_60
+  Scenario: A summary stored as a new episode that points to the same evidence adds no support
+    Given the observation "Asks for the migration plan before any code" in episode "ep-1"
+    And the observation "Wants the migration plan before the code" in episode "ep-2"
+    And a summary episode "ep-summary" that points back to episodes "ep-1" and "ep-2" as its evidence
+    And a summary observation "Two sessions asked for the plan first" stored in episode "ep-summary" is cited as evidence
+    When Dream Mode infers the pattern "Tends to want the migration plan before code" from all observations
+    Then no pattern is proposed
+
+  @pending_60
   Scenario: Recall shows a pattern as an inference with its source count
     Given a pattern "Tends to want the migration plan before code" supported by 3 episodes
     When a session asks "Tends to want the migration plan before code"
     Then the recalled line for "Tends to want the migration plan before code" is labelled as an inference
     And that line states 3 sources
     And that line does not read as an instruction
+
+  @pending_60
+  Scenario: A project pattern is recalled in its own project as an unconfirmed inference
+    Given a pattern "Tends to want the migration plan before code" supported by 3 episodes in project "project-a"
+    When a session in project "project-a" asks "Tends to want the migration plan before code"
+    Then the pattern is recalled labelled as an unconfirmed inference
+    And the pattern stays in project "project-a"
+
+  @pending_60
+  Scenario: A project pattern is not recalled in another project
+    Given a pattern "Tends to want the migration plan before code" supported by 3 episodes in project "project-a"
+    When a session in project "project-b" asks "Tends to want the migration plan before code"
+    Then the pattern is not recalled
+
+  @pending_60
+  Scenario: A project pattern is not recalled in a session with no project
+    Given a pattern "Tends to want the migration plan before code" supported by 3 episodes in project "project-a"
+    When a session with no project asks "Tends to want the migration plan before code"
+    Then the pattern is not recalled
+
+  @pending_60
+  Scenario: A project pattern is never written into USER.md or the system prompt
+    Given a USER.md containing "Name: Lo"
+    And a pattern "Tends to want the migration plan before code" supported by 3 episodes in project "project-a"
+    Then USER.md still contains only "Name: Lo"
+    And the system prompt block does not mention "migration plan"
+    And no USER.md proposal mentions "migration plan"
 
   @pending_60
   Scenario: A pattern keeps links to its supporting observations and episodes

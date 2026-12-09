@@ -67,11 +67,27 @@ def _provider(world):
     return world.provider
 
 
+def _session(world, project=None, session="s-fresh"):
+    """Open a new session for ``project`` (None: no project). One process owns the store at a time."""
+    if world.provider is not None:
+        try:
+            world.provider.shutdown()
+        except Exception:
+            pass
+    provider = RelateDBMemoryProvider()
+    kwargs = dict(hermes_home=str(world.home), embedder=world.embedder)
+    if project is not None:
+        kwargs["project"] = project
+    provider.initialize(session, **kwargs)
+    world.provider = provider
+    return provider
+
+
 def _day(n):
     return f"2026-03-{int(n):02d}T10:00:00Z"
 
 
-def _observe(world, text, episode, slot=None):
+def _observe(world, text, episode, slot=None, scope=None):
     """Record one observation fact that cites ``episode``; returns its id."""
     provider = _provider(world)
     index = len(world.observations) + 1
@@ -82,20 +98,23 @@ def _observe(world, text, episode, slot=None):
             text="session transcript", mentions=[],
         )
     fact_id = f"obs-{index}"
+    slot = slot or (f"observation/{scope}/{fact_id}" if scope else f"observation/{fact_id}")
     provider.store.record_fact(
-        fact_id=fact_id, text=text, slot=slot or f"observation/{fact_id}", valid_from=_day(len(world.episodes)),
+        fact_id=fact_id, text=text, slot=slot, valid_from=_day(len(world.episodes)),
         recorded_at=_day(len(world.episodes)), episode_id=episode, about=[], embedding=world.embedder.embed_one(text),
         origin="turn",
     )
-    world.observations.append(SimpleNamespace(id=fact_id, text=text, episode=episode, slot=slot or f"observation/{fact_id}"))
+    world.observations.append(SimpleNamespace(id=fact_id, text=text, episode=episode, slot=slot))
     return fact_id
 
 
-def _infer(world, text, evidence_ids):
+def _infer(world, text, evidence_ids, scope=None):
     from relatedb_memory import dream  # not implemented yet: fails until the pattern story lands
 
     provider = _provider(world)
-    world.ctx.llm.script({"patterns": [{"topic": PATTERN_TOPIC, "text": text, "evidence": list(evidence_ids)}], "retire": []})
+    # v1 trusts the scope the model names (strict provenance is deferred to #68); null means personal.
+    pattern = {"scope": scope, "topic": PATTERN_TOPIC, "text": text, "evidence": list(evidence_ids)}
+    world.ctx.llm.script({"patterns": [pattern], "retire": []})
     dream.register(world.ctx, provider)
     world.ctx.fire_idle_task(PATTERN_TASK)
     world.pattern_text = text
@@ -115,10 +134,10 @@ def _user_md(world):
     return world.home / "memories" / "USER.md"
 
 
-def _supported_pattern(world, text, episodes):
+def _supported_pattern(world, text, episodes, scope=None):
     for i in range(1, episodes + 1):
-        _observe(world, f"Observation {i}: asks for the migration plan first", f"ep-{i}")
-    _infer(world, text, [o.id for o in world.observations])
+        _observe(world, f"Observation {i}: asks for the migration plan first", f"ep-{i}", scope=scope)
+    _infer(world, text, [o.id for o in world.observations], scope=scope)
 
 
 def _cypher(world, query, **params):
@@ -157,6 +176,7 @@ def no_pattern_task_by_default(world):
     world.monkeypatch.delenv("RELATEDB_DREAM_PATTERNS", raising=False)
     world.monkeypatch.setenv("RELATEDB_DREAM", "1")
     dream.register(world.ctx)
+    assert PATTERN_TASK not in world.ctx.idle_tasks
     assert not any("pattern" in key for key in world.ctx.aux_tasks)
 
 
@@ -182,6 +202,31 @@ def given_summary(world, text, episode):
     _observe(world, text, episode)
 
 
+@given(parsers.parse('a summary episode "{summary}" that points back to episodes "{first}" and "{second}" as its evidence'))
+def given_summary_episode(world, summary, first, second):
+    provider = _provider(world)
+    provider.store.record_episode(
+        episode_id=summary, session=f"s-{summary}", kind="message", at=_day(9), text="summary of earlier sessions", mentions=[]
+    )
+    world.episodes.add(summary)
+    for original in (first, second):
+        provider.store.run(
+            "MATCH (s:Episode {id: $s}), (o:Episode {id: $o}) CREATE (s)-[:SUMMARISES]->(o)", s=summary, o=original
+        )
+
+
+@given(parsers.parse('a summary observation "{text}" stored in episode "{episode}" is cited as evidence'))
+def given_summary_episode_observation(world, text, episode):
+    # The observation belongs to the summary episode; support resolves through SUMMARISES to ep-1 and ep-2.
+    _observe(world, text, episode)
+
+
+@given(parsers.parse('a pattern "{text}" supported by {count:d} episodes in project "{project}"'))
+def given_scoped_pattern(world, text, count, project):
+    _supported_pattern(world, text, count, scope=project)
+    world.pattern_scope = project
+
+
 @given(parsers.parse('a pattern "{text}" supported by {count:d} episodes'))
 def given_pattern(world, text, count):
     _supported_pattern(world, text, count)
@@ -200,6 +245,16 @@ def user_md_containing(world, text):
 @when(parsers.parse('Dream Mode infers the pattern "{text}" from all observations'))
 def when_infer(world, text):
     _infer(world, text, [o.id for o in world.observations])
+
+
+@when(parsers.parse('a session in project "{project}" asks "{query}"'))
+def when_project_asks(world, project, query):
+    world.answer = _session(world, project=project).prefetch(query)
+
+
+@when(parsers.parse('a session with no project asks "{query}"'))
+def when_no_project_asks(world, query):
+    world.answer = _session(world).prefetch(query)
 
 
 @when(parsers.parse('a session asks "{query}"'))
@@ -285,6 +340,30 @@ def one_pattern(world, count):
     patterns = _patterns(world)
     assert len(patterns) == 1
     assert patterns[0]["support"] == count and patterns[0]["status"] == "open"
+
+
+@then("the pattern is not recalled")
+def pattern_not_recalled(world):
+    assert world.pattern_text not in world.answer
+
+
+@then("the pattern is recalled labelled as an unconfirmed inference")
+def pattern_recalled_unconfirmed(world):
+    lines = [line for line in world.answer.splitlines() if world.pattern_text in line]
+    assert len(lines) == 1, f"expected one recalled line for the pattern, got {lines}"
+    assert "not confirmed" in lines[0].lower() and "inference" in lines[0].lower()
+    assert not INSTRUCTION_WORDS.search(lines[0].replace(world.pattern_text, ""))
+
+
+@then(parsers.parse('the pattern stays in project "{project}"'))
+def pattern_scope(world, project):
+    rows = _cypher(world, "MATCH (p:Fact {kind: 'pattern'}) WHERE p.closedAt IS NULL RETURN p.slot AS slot")
+    assert len(rows) == 1 and project in rows[0]["slot"]
+
+
+@then(parsers.parse("the pattern is proposed with {count:d} supporting episodes only"))
+def pattern_support_exact(world, count):
+    assert [p["support"] for p in _patterns(world)] == [count]
 
 
 @then("no pattern is proposed")

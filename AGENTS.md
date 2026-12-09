@@ -5,15 +5,17 @@ Guidance for coding agents and contributors working on `hermes-relatedb`.
 ## Decision context graph
 
 Architecture Decision Records live in `docs/adr/` and specifications in
-`specs/`. They are indexed in a committed Relate directory store at
+`specs/`. They are indexed in a Relate directory store at
 `docs/context-graph/` (JSON snapshot codec, see ADR-0004 and
-`specs/context-graph.md`). Query it before editing code, so you read only the
+`specs/context-graph.md`). The store is a build artifact: it is gitignored and
+never committed (ADR-0015). Query it before editing code, so you read only the
 decisions that are still active instead of grepping every ADR.
 
 ### Query (read-only)
 
-Always open the store read-only. A read-only connection never modifies the
-working tree.
+`--query` rebuilds the store from the sources before it reads, so a fresh clone
+needs no separate step. Otherwise open the store read-only; a read-only
+connection never modifies it.
 
 ```sh
 # Active decisions: Accepted and not fully superseded
@@ -24,7 +26,8 @@ uv run python tools/index_specs.py --query chain --target ADR-0005
 uv run python tools/index_specs.py --query blast --target relatedb_memory.store
 ```
 
-With the Relate CLI installed, serve the graph over MCP. `--read-only=live`
+With the Relate CLI installed, build the store with `make index-specs`, then
+serve the graph over MCP. `--read-only=live`
 follows the writer's WAL, so an agent sees refreshes while a contributor
 re-indexes:
 
@@ -47,20 +50,21 @@ MATCH (:Module {name: $target})-[:CITES|MENTIONS]-(a:ADR) RETURN a.number, a.tit
 A partial amendment (`Amends: ADR-XXXX` in the ADR header) creates a
 `SUPERSEDES {partial: true}` edge. The amended ADR stays active; read both.
 
-### Refresh
+### Rebuild
 
-After you add or edit `docs/adr/*.md`, `specs/*.md` or a module docstring:
+The store is never committed, so it cannot cause merge conflicts. Rebuild it
+locally after you add or edit `docs/adr/*.md`, `specs/*.md` or a module
+docstring, after a checkout, rebase or pull, or whenever it is missing:
 
 ```sh
-make index-specs   # also runs `make setup-git`
-git add docs/context-graph
+make index-specs   # builds or refreshes docs/context-graph/, about a second
 ```
 
-`make setup-git` sets `git config diff.relate-json.textconv "jq ."` (install
-`jq`) so `graph.json` diffs are readable. `.gitattributes` already maps the file
-to that driver. The indexer is idempotent: with no Markdown change it writes
-nothing and `git status --short` stays clean. `python tools/index_specs.py
---check` exits 1 when the store is stale.
+Commit only the sources (`docs/adr/`, `specs/`, the modules), never
+`docs/context-graph/`. The indexer is idempotent: with no source change it
+writes nothing. `uv run python tools/index_specs.py --check` exits 1 when the
+local store is stale. To start from scratch, delete `docs/context-graph/` and
+run `make index-specs` again.
 
 ### ADR format
 

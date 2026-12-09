@@ -218,7 +218,7 @@ make install   # copy this checkout into every local Hermes profile
 hermes plugins doctor .   # check the plugin against the Hermes runtime
 ```
 
-Design decisions are recorded as ADRs in `docs/adr/` and indexed into a Relate graph in `docs/context-graph/`. Read `AGENTS.md` before you change storage or architecture. If you edit ADRs, specs or module docstrings, run `make index-specs` and commit the updated `docs/context-graph/`.
+Design decisions are recorded as ADRs in `docs/adr/` and indexed into a Relate graph in `docs/context-graph/`, a gitignored build artifact. Read `AGENTS.md` before you change storage or architecture. Run `make index-specs` to build the graph; do not commit it.
 
 ## License
 

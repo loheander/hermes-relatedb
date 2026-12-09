@@ -90,6 +90,30 @@ Feature: Dream Mode run lifecycle, opt-in and inspectability
     And 0 episodes are still pending
     And the proposed fact is stored
 
+  Scenario: Interrupted publication leaves all or nothing
+    Given a profile with Dream Mode enabled and 3 captured episodes
+    And the LLM will propose one fact
+    When "hermes relatedb dream" is run and the process dies while publishing its changes
+    And the store is reopened with a fresh handle after the restart
+    Then the store is either in its previous state or fully committed
+    # Previous state: no fact, the checkpoint unchanged, the batch still pending.
+    # Fully committed: the fact, the advanced checkpoint and the matching DreamRun record.
+    # Changes visible without the checkpoint or the DreamRun record are never acceptable.
+
+  Scenario: A manual run is refused while a scheduled run holds the store
+    Given a profile with Dream Mode enabled and 3 captured episodes
+    And the Dream Mode plugin entry point has registered
+    And the LLM will propose one fact
+    And a scheduled run is in the middle of processing the store
+    When "hermes relatedb dream" is run
+    Then the command exits non-zero
+    And the command output says the store is busy
+    And the manual run makes no LLM call
+    When the scheduled run finishes
+    Then the latest Dream run is recorded as completed
+    And exactly one Dream run exists
+    And the proposed fact is stored
+
   Scenario: Re-run over unchanged input
     Given a profile with Dream Mode enabled and 3 captured episodes
     And the LLM will propose one fact

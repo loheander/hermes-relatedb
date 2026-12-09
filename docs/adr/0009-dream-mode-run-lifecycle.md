@@ -23,13 +23,15 @@ Dream Mode (#33) consolidates captured episodes into reviewed facts and profile 
 2. None: record a `DreamRun` with outcome `skipped` and make no LLM call.
 3. Otherwise call `ctx.llm.complete_structured` once for the batch with a closed JSON schema.
 4. Validate each proposal. Valid ones are applied (unless dry run), invalid ones are rejected and recorded.
-5. Publish all applied changes and advance the checkpoint in one write, then record the `DreamRun`. A failure before that write publishes nothing and leaves the checkpoint where it was; the run is recorded `failed` with the error.
+5. Publish in one atomic write: the applied changes, the advanced checkpoint, and the `DreamRun` record with its `checkpointAfter`, all in the same store transaction. After an interruption at any point, a restart finds either the previous state with the batch still pending, or the fully committed state with its matching checkpoint and `DreamRun` record. A state with visible changes but a missing checkpoint or record must never exist. A failure before that write publishes nothing and leaves the checkpoint where it was; the run is then recorded `failed` with the error in a separate write that carries no applied changes.
+
+Only one run may hold a store at a time. If a manual run starts while a scheduled run is processing the same store, or the reverse, the second run fails at once with a clear "store is busy" message and a non-zero exit code. It does not queue, makes no LLM call, and writes nothing, including no `DreamRun` record. Single-writer access to the store (ADR-0005) decides which run proceeds.
 
 The idle task and the manual command share this lifecycle. The manual command `hermes relatedb dream` ignores idle state; `--dry-run` runs steps 1 to 4, which includes the model call, and records the run but applies nothing and does not move the checkpoint. Its output warns that the call can incur charges. A user who wants no call at all uses `--status`; `--status` reads only.
 
 ### Apply checkpoint
 
-The checkpoint is the `(at, id)` position of the last episode of the last completed, non-dry run, stored as `checkpointAfter` on that `DreamRun`. A run always starts from the latest such value. Because the checkpoint moves only together with the published changes, an interrupted run resumes without losing source episodes. Applying is idempotent: a proposed fact whose open slot already holds the same text is recorded as unchanged and creates no fact and no `DUPLICATE_OF` link (ADR-0008), so repeating a statement does not raise corroboration.
+The checkpoint is the `(at, id)` position of the last episode of the last completed, non-dry run, stored as `checkpointAfter` on that `DreamRun`. A run always starts from the latest such value. Because the checkpoint moves only together with the published changes and the `DreamRun` record, in one transaction, an interrupted run resumes without losing source episodes. Applying is idempotent: a proposed fact whose open slot already holds the same text is recorded as unchanged and creates no fact and no `DUPLICATE_OF` link (ADR-0008), so repeating a statement does not raise corroboration.
 
 ### DreamRun schema
 
@@ -51,6 +53,8 @@ Under `memory.relatedb-memory`, with matching `RELATEDB_*` variables: `dream` (b
 
 - Off costs nothing and changes nothing for existing users.
 - Every run, including skipped, failed and dry runs, leaves an inspectable node, so "why did it not run" is answerable from the graph or `--status`.
+- Publication needs a store write that spans facts, checkpoint, and `DreamRun` atomically. If the store cannot offer that, the implementing story must say so and revisit this decision before building on it.
+- A second run against a busy store is refused rather than delayed, so a user may have to retry the manual command. The refusal is visible and loses nothing.
 - One LLM call per batch bounds cost per run; the backlog drains over several runs.
 - A second plugin entry point means two registration paths to keep consistent, and `fact` origins need a new value (for example `dream`) in `schema.FACT_ORIGINS` so recall can rank them (ADR-0007).
 
@@ -61,8 +65,7 @@ The scenarios fix none of these.
 1. **Batch size default.** Large enough to drain a backlog in a few runs, small enough for the model context. Proposal: 50 episodes, tuned by character budget rather than count.
 2. **Cooldown defaults.** Proposal: `interval_hours` 24 and `min_idle_hours` 2, which matches the Hermes idle-task defaults. The host raises `interval_hours` to its own minimum of 1.
 3. **What "idle" means for a gateway with many sessions.** The host measures idleness for the process; a gateway serving several users may never be idle. Options: process-wide idle as the host defines it, per-profile idle, or ignore idle and rely on `interval_hours`. `--status` exposes `idle_seconds` so the effect is visible.
-4. **Manual run when the idle task is mid-run.** Serialise with a lock file, or fail the second run with a clear message.
-5. **Command name.** The issue says `hermes relatedb dream`; the existing CLI is `hermes relatedb-memory`. Register a second top-level command or add `dream` to the existing one.
-6. **How the CLI handler receives the plugin context.** The scenarios assume `cli.main(argv, ctx=..., embedder=...)`; the real wiring through `register_cli_command` may differ.
-7. **Dream-created fact origin and confidence.** Whether dream facts need their own `origin`, and whether corroboration (`seen`) should ever grow from a re-run; the scenarios only require that it does not.
-8. **Reprocessing.** Whether a flag should let a user re-run a batch from an earlier checkpoint.
+4. **Command name.** The issue says `hermes relatedb dream`; the existing CLI is `hermes relatedb-memory`. Register a second top-level command or add `dream` to the existing one.
+5. **How the CLI handler receives the plugin context.** The scenarios assume `cli.main(argv, ctx=..., embedder=...)`; the real wiring through `register_cli_command` may differ.
+6. **Dream-created fact origin and confidence.** Whether dream facts need their own `origin`, and whether corroboration (`seen`) should ever grow from a re-run; the scenarios only require that it does not.
+7. **Reprocessing.** Whether a flag should let a user re-run a batch from an earlier checkpoint.

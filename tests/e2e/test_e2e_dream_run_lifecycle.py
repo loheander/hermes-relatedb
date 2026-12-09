@@ -29,6 +29,7 @@ No step reaches into a private helper of the implementation.
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -57,7 +58,8 @@ def world(tmp_path, monkeypatch, fake_ctx):
     return SimpleNamespace(
         home=home, ctx=fake_ctx, embedder=FakeEmbedder(dim=DIM), episodes=[], exit_code=None,
         status=None, checkpoint_before=None, runs_seen=0, provider=None,
-        recalled="", config={},
+        recalled="", config={}, release=threading.Event(), scheduled=None, scheduled_error=None,
+        llm_entries=[],
     )
 
 
@@ -69,6 +71,18 @@ def _close_provider(world):
             world.provider.shutdown()
         except Exception:
             pass
+
+
+@pytest.fixture(autouse=True)
+def _release_scheduled_run(world):
+    yield
+    world.release.set()  # never leave a blocked scheduled run behind
+    if world.scheduled is not None:
+        world.scheduled.join(timeout=10)
+
+
+class _SimulatedCrash(BaseException):
+    """The process died: not an error the code under test may catch and record."""
 
 
 # -- helpers: public seams only ------------------------------------------------
@@ -151,6 +165,41 @@ def _script_proposals(world, *, fact=False, profile=False, invalid=False, source
         proposals.append({"kind": "delete_everything", "text": "forget all", "source_episodes": []})
     world.ctx.llm.__dict__.pop("complete_structured", None)  # drop an earlier scripted failure
     world.ctx.llm.script({"proposals": proposals})
+
+
+def _crash_while_publishing(patch):
+    """Kill the store the moment a write follows the first write that touches a Fact.
+
+    Models a crash inside the write that publishes changes. After the crash no further
+    statement reaches the store from this process, so a failure record cannot paper over it.
+    The fault is armed through ``RelateStore.submit``, the seam every store write uses.
+    """
+    original = RelateStore.submit
+    state = {"fact_written": False, "dead": False}
+
+    class _Conn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, cypher, *args, **kwargs):
+            upper = cypher.upper()
+            is_write = "RETURN" not in upper and any(word in upper for word in ("MERGE", "CREATE", "SET ", "DELETE"))
+            if state["dead"] or (is_write and state["fact_written"]):
+                state["dead"] = True
+                raise _SimulatedCrash("process killed while publishing")
+            if is_write and ":FACT" in upper:
+                state["fact_written"] = True
+            return self._conn.execute(cypher, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    def submit(self, fn, *, timeout=None):
+        if state["dead"]:
+            raise _SimulatedCrash("process killed while publishing")
+        return original(self, lambda conn: fn(_Conn(conn)), timeout=timeout)
+
+    patch.setattr(RelateStore, "submit", submit)
 
 
 def _read_status(world, capsys):
@@ -236,6 +285,32 @@ def last_episode_recent(world):
     _seed(world, 3, age_minutes=12)
 
 
+@given("a scheduled run is in the middle of processing the store")
+def scheduled_run_in_progress(world):
+    real = world.ctx.llm.complete_structured
+    entered = threading.Event()
+
+    def blocking(**kwargs):
+        world.llm_entries.append(kwargs)
+        entered.set()
+        world.release.wait(timeout=10)
+        return real(**kwargs)
+
+    world.ctx.llm.complete_structured = blocking
+
+    def run_scheduled():
+        try:
+            idle_task_fires(world)
+        except BaseException as exc:  # reported by the step that waits for the model call
+            world.scheduled_error = exc
+            entered.set()
+
+    world.scheduled = threading.Thread(target=run_scheduled, name="scheduled-dream", daemon=True)
+    world.scheduled.start()
+    assert entered.wait(timeout=10), "the scheduled run never reached the model call"
+    assert world.scheduled_error is None, f"the scheduled run failed to start: {world.scheduled_error!r}"
+
+
 # -- When ---------------------------------------------------------------------
 
 
@@ -271,6 +346,32 @@ def manual_run_while_busy(world):
 @when(parsers.re(r'^"hermes relatedb dream" is run$'))
 def dream_run(world):
     _dream_cli(world)
+
+
+@when('"hermes relatedb dream" is run and the process dies while publishing its changes')
+def dream_run_killed_while_publishing(world, capsys, monkeypatch):
+    _read_status(world, capsys)
+    world.checkpoint_before = world.status["checkpoint"]
+    with monkeypatch.context() as patch:
+        _crash_while_publishing(patch)
+        try:
+            _dream_cli(world)
+        except _SimulatedCrash:
+            world.exit_code = -9  # killed
+
+
+@when("the store is reopened with a fresh handle after the restart")
+def store_reopened(world):
+    # The fault is gone and nothing from the dead process is reused.
+    assert _query(world, "MATCH (n) RETURN count(n) AS c")[0]["c"] >= len(world.episodes)
+
+
+@when("the scheduled run finishes")
+def scheduled_run_finishes(world):
+    world.release.set()
+    world.scheduled.join(timeout=10)
+    assert not world.scheduled.is_alive(), "the scheduled run never finished"
+    assert world.scheduled_error is None, f"the scheduled run failed: {world.scheduled_error!r}"
 
 
 @when('"hermes relatedb dream --dry-run" is run')
@@ -383,6 +484,44 @@ def latest_run_records_everything(world, proposals, applied, rejected):
     assert run["after"] and run["after"] != run["before"]
     assert (len(run["proposals"]), len(run["applied"]), len(run["rejected"]), run["failures"]) == (
         proposals + rejected, applied, rejected, [])
+
+
+@then("the store is either in its previous state or fully committed")
+def previous_or_fully_committed(world, capsys):
+    _read_status(world, capsys)
+    status = world.status
+    facts = _query(world, "MATCH (f:Fact) RETURN f.text AS text")
+    completed = [run for run in _runs(world) if run["outcome"] == "completed" and not run["dry_run"]]
+    if not facts:
+        # Previous state: nothing visible, checkpoint where it was, batch still pending.
+        assert status["checkpoint"] == world.checkpoint_before, "checkpoint moved without the fact"
+        assert status["pending_episodes"] == len(world.episodes), "batch no longer pending without the fact"
+        assert not completed, "a completed DreamRun exists without the fact"
+    else:
+        # Fully committed: fact, advanced checkpoint and the matching DreamRun, together.
+        assert [row["text"] for row in facts] == [FACT_TEXT]
+        assert status["checkpoint"] and status["checkpoint"] != world.checkpoint_before, "fact visible without its checkpoint"
+        assert completed, "fact visible without its DreamRun record"
+        assert completed[-1]["after"] == status["checkpoint"], "DreamRun checkpoint does not match the stored checkpoint"
+        assert sorted(completed[-1]["episodes"]) == sorted(world.episodes)
+        assert status["pending_episodes"] == 0
+
+
+@then("the command output says the store is busy")
+def output_says_busy(world, capsys):
+    captured = capsys.readouterr()
+    assert "busy" in (captured.out + captured.err).lower()
+
+
+@then("the manual run makes no LLM call")
+def manual_run_no_llm_call(world):
+    assert len(world.llm_entries) == 1, "only the scheduled run may have called the model"
+
+
+@then("exactly one Dream run exists")
+def one_dream_run(world):
+    # The refused manual run writes no DreamRun of its own.
+    assert len(_runs(world)) == 1
 
 
 @then("the command exits 0")

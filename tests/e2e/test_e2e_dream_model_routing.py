@@ -12,10 +12,12 @@ ADR-0010, open to review together with the feature file)::
         ``ctx.register_auxiliary_task``
     cli.main(argv, ctx=ctx) -> int
       - dream [--path <store>] [--limit N] [--timeout SECONDS] [--retries N]
+        (``--retries`` defaults to 0: Hermes already retries transient errors)
       - dream --dry-run [--path <store>]   (calls the model; applies nothing)
       - dream --status [--path <store>]
       ``ctx`` is the Hermes plugin context; Dream calls go through
       ``ctx.llm.complete_structured(..., task="relatedb_consolidation")``.
+      The plugin reads the route without a call through ``ctx.resolve_task(SLOT)``.
     scheduled runs
       - ``dream.register(ctx)`` registers the idle task when the profile
         config has ``dream: true``; firing it runs the same lifecycle
@@ -23,29 +25,36 @@ ADR-0010, open to review together with the feature file)::
       - every run, including refused and failed ones, is recorded as a
         ``(:DreamRun)`` node with ``outcome`` (``completed``, ``skipped``,
         ``failed``, ``refused``), ``dryRun`` and ``error`` (ADR-0009, ADR-0010)
+      - a run that completed through a Hermes fallback also records ``fellBack``
+        (true), the answering ``provider`` and ``model`` (``result.provider`` and
+        ``result.model``) and the ``intendedModel`` of the slot
 
-Simulation notes. The fake context does not model the user's Hermes config, so
-"the slot resolves to a model" is simulated by writing ``provider`` and
-``model`` into the registered task's ``defaults``; an unset slot has empty
-defaults. A configured fallback is simulated by writing a ``fallback`` entry
-into the same ``defaults`` (the real source is open question 2 of ADR-0010). "Hermes cannot guarantee the
-route" is a separate switch, ``ctx.no_fallback_guaranteed = False`` (the host
-reports no no-fallback guarantee); it is independent of ``defaults["fallback"]``.
-"Active memory" is every node except ``(:DreamRun)`` plus the apply checkpoint
-(the ``checkpointAfter`` of the last completed, non-dry run). The batch is the ``--limit`` oldest episodes. Episodes are sent as
-``input`` items that are mappings with ``id`` and ``text`` keys.
+Simulation notes. The fake context models the user's Hermes config apart from
+the plugin's registered defaults (``ctx.host_config``, Hermes v0.23.6, commit
+a6d60eda). "The slot resolves to a model" writes ``provider`` and ``model`` into
+``host_config["auxiliary"][SLOT]``. An unset slot has no block, which Hermes
+treats as ``provider: auto``, answered by the chat model, so a plugin that does
+not refuse it reaches the chat model and the scenario fails. A configured
+fallback is an entry in that block's ``fallback_chain``. Failures are scripted
+per route (``ctx.llm.route_fails``); the fake then applies the Hermes transient
+retries and fallbacks, so ``ctx.llm.calls`` lists physical requests. A failing
+slot model falls back to the chat model unless "Hermes has no fallback model
+available" (the main provider is cleared, which Hermes treats as no implicit
+fallback). "Active memory" is every node except ``(:DreamRun)`` plus the apply
+checkpoint (the ``checkpointAfter`` of the last completed, non-dry run). The
+batch is the ``--limit`` oldest episodes. Episodes are sent as ``input`` items
+that are mappings with ``id`` and ``text`` keys.
 """
 
 from __future__ import annotations
 
 import json
-import yaml
 from types import SimpleNamespace
 
 import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from dream_support import LlmCall
+from dream_support import BadRequestError, InternalServerError, LlmCall, ProviderTimeout, RateLimitError
 
 scenarios("features/dream_model_routing.feature")
 
@@ -60,6 +69,7 @@ CHECKPOINT = (
     "RETURN r.checkpointAfter AS c ORDER BY r.startedAt"
 )
 RUNS = "MATCH (r:DreamRun) RETURN r.outcome AS outcome, r.dryRun AS dry_run, r.startedAt AS started ORDER BY r.startedAt"
+RUN_PROPERTIES = "MATCH (r:DreamRun) RETURN properties(r) AS p ORDER BY r.startedAt"
 
 
 @pytest.fixture
@@ -98,6 +108,22 @@ def _dream_runs(world):
         return store.run(RUNS)
 
 
+def _last_run_properties(world):
+    with _store(world) as store:
+        rows = store.run(RUN_PROPERTIES)
+    assert rows, "no DreamRun node was written"
+    return rows[-1]["p"]
+
+
+def _slot_block(world):
+    return world.ctx.host_config["auxiliary"].setdefault(SLOT, {})
+
+
+def _slot_route(world):
+    resolved = world.ctx.resolve_task(SLOT)
+    return resolved.provider, resolved.model
+
+
 def _refusal_output(world) -> str:
     return " ".join(str(part) for part in (world.stdout, world.stderr, world.message)).lower()
 
@@ -108,28 +134,6 @@ def _run_cli(world, capsys, *argv):
     world.exit_code = cli.main(["dream", "--path", str(world.store_dir), *argv], ctx=world.ctx)
     captured = capsys.readouterr()
     world.stdout, world.stderr = captured.out, captured.err
-
-
-def _install_llm_behaviour(world, outcomes):
-    """Replace ``complete_structured`` with a scripted sequence of results or exceptions.
-
-    The last outcome repeats. Every attempt is recorded in ``ctx.llm.calls``.
-    """
-    llm = world.ctx.llm
-    original = llm.complete_structured
-    attempts = {"n": 0}
-
-    def complete_structured(**kwargs):
-        outcome = outcomes[min(attempts["n"], len(outcomes) - 1)]
-        attempts["n"] += 1
-        if isinstance(outcome, BaseException):
-            fields = LlmCall.__dataclass_fields__
-            llm.calls.append(LlmCall(**{k: (tuple(kwargs[k]) if k == "input" else kwargs.get(k)) for k in fields}))
-            raise outcome
-        llm.script(PROPOSAL)
-        return original(**kwargs)
-
-    llm.complete_structured = complete_structured
 
 
 def _all_text(call: LlmCall) -> str:
@@ -168,51 +172,80 @@ def store_with_episodes(world, datatable):
 @given(parsers.parse('the Hermes chat model is "{model}" from provider "{provider}"'))
 def chat_model(world, model, provider):
     world.chat = (provider, model)
+    world.ctx.host_config["model"] = {"provider": provider, "default": model}
 
 
 @given(parsers.parse('the consolidation slot resolves to model "{model}" from provider "{provider}"'))
 def slot_resolves(world, model, provider):
-    world.ctx.aux_tasks[SLOT]["defaults"].update(provider=provider, model=model)
+    _slot_block(world).update(provider=provider, model=model)
 
 
-@given("a fallback model is configured for the consolidation slot")
-def slot_has_fallback(world):
-    world.ctx.aux_tasks[SLOT]["defaults"]["fallback"] = {"provider": "fallback-cloud", "model": "fallback-paid"}
+@given(parsers.parse('the consolidation slot has provider "{provider}" but no model'))
+def slot_without_model(world, provider):
+    _slot_block(world).update(provider=provider, model="")
 
 
-@given("no fallback model is configured for the consolidation slot")
-def slot_has_no_fallback(world):
-    assert "fallback" not in world.ctx.aux_tasks[SLOT]["defaults"]
+@given(parsers.parse('the consolidation slot has model "{model}" from provider "{provider}" without a base URL or key'))
+def slot_without_credentials(world, model, provider):
+    _slot_block(world).update(provider=provider, model=model, base_url="", api_key="")
 
 
-@given("Hermes cannot guarantee the route for the consolidation slot")
-def route_not_guaranteed(world):
-    world.ctx.no_fallback_guaranteed = False
+@given(parsers.parse('a fallback model "{model}" from provider "{provider}" is configured for the consolidation slot'))
+def slot_has_fallback(world, model, provider):
+    _slot_block(world).setdefault("fallback_chain", []).append({"provider": provider, "model": model})
 
 
 @given("the consolidation slot has no provider or model chosen")
 def slot_unset(world):
-    world.ctx.aux_tasks[SLOT]["defaults"].clear()
+    world.ctx.host_config["auxiliary"].pop(SLOT, None)
+
+
+@given(parsers.parse("Hermes retries a transient error {count:d} time on the same model"))
+@given(parsers.parse("Hermes retries a transient error {count:d} times on the same model"))
+def hermes_transient_retries(world, count):
+    world.ctx.host_config["auxiliary"]["transient_retries"] = count
+
+
+@given("Hermes has no fallback model available")
+def no_fallback_available(world):
+    # Hermes skips its implicit main-model fallback when no main provider is configured.
+    world.ctx.host_config["model"] = {"provider": "", "default": ""}
 
 
 @given("the model returns one valid proposal")
 def model_returns_proposal(world):
-    _install_llm_behaviour(world, [None])
+    world.ctx.llm.script(PROPOSAL)
 
 
-@given(parsers.parse('the model always fails with "{message}"'))
-def model_always_fails(world, message):
-    _install_llm_behaviour(world, [RuntimeError(message)])
+@given(parsers.parse('the slot model always fails with "{message}"'))
+def slot_model_always_fails(world, message):
+    world.ctx.llm.route_fails(*_slot_route(world), InternalServerError(message))
 
 
-@given("the model always times out")
-def model_always_times_out(world):
-    _install_llm_behaviour(world, [TimeoutError("timed out")])
+@given(parsers.parse('the chat model always fails with "{message}"'))
+def chat_model_always_fails(world, message):
+    world.ctx.llm.route_fails(*world.chat, InternalServerError(message))
 
 
-@given("the model times out once and then returns one valid proposal")
-def model_times_out_once(world):
-    _install_llm_behaviour(world, [TimeoutError("timed out"), None])
+@given(parsers.parse('the slot model rejects every request with "{message}"'))
+def slot_model_rejects(world, message):
+    world.ctx.llm.route_fails(*_slot_route(world), BadRequestError(message))
+
+
+@given(parsers.parse('the slot model always fails with a rate limit "{message}"'))
+def slot_model_rate_limited(world, message):
+    world.ctx.llm.route_fails(*_slot_route(world), RateLimitError(message))
+
+
+@given("the slot model always times out")
+def slot_model_always_times_out(world):
+    world.ctx.llm.route_fails(*_slot_route(world), ProviderTimeout("timed out"))
+
+
+@given("the slot model times out once and then returns one valid proposal")
+def slot_model_times_out_once(world):
+    world.ctx.llm.route_fails(*_slot_route(world), ProviderTimeout("timed out"), times=1)
+    world.ctx.llm.script(PROPOSAL)
 
 
 # -- When ---------------------------------------------------------------------
@@ -223,12 +256,13 @@ def run_dream(world, capsys):
     _run_cli(world, capsys)
 
 
-@when(parsers.parse("Dream Mode runs with {retries:d} retries"))
-def run_dream_with_retries(world, capsys, retries):
-    _run_cli(world, capsys, "--retries", str(retries))
+@when(parsers.parse("Dream Mode runs with a {timeout:d} second timeout"))
+def run_dream_with_timeout(world, capsys, timeout):
+    _run_cli(world, capsys, "--timeout", str(timeout))
 
 
 @when(parsers.parse("Dream Mode runs with a {timeout:d} second timeout and {retries:d} retries"))
+@when(parsers.parse("Dream Mode runs with a {timeout:d} second timeout and {retries:d} retry"))
 def run_dream_with_timeout_and_retries(world, capsys, timeout, retries):
     _run_cli(world, capsys, "--timeout", str(timeout), "--retries", str(retries))
 
@@ -241,34 +275,6 @@ def run_dream_with_batch(world, capsys, limit):
 @when("Dream Mode runs with --dry-run")
 def run_dream_dry_run(world, capsys):
     _run_cli(world, capsys, "--dry-run")
-
-
-@when(parsers.parse('Dream Mode runs as a "{mode}" run'))
-def run_dream_as_mode(world, capsys, monkeypatch, mode):
-    if mode == "manual":
-        _run_cli(world, capsys)
-    elif mode == "dry run":
-        _run_cli(world, capsys, "--dry-run")
-    else:
-        assert mode == "scheduled"
-        from relatedb_memory import config as relatedb_config
-        from relatedb_memory import dream
-
-        home = world.store_dir.parent
-        monkeypatch.setenv("HERMES_HOME", str(home))
-        (home / relatedb_config.CONFIG_FILENAME).write_text(
-            yaml.safe_dump({"memory": {relatedb_config.PROVIDER_NAME: {
-                "dream": True, "db_path": str(world.store_dir), "snapshot_format": "json"}}}),
-            encoding="utf-8",
-        )
-        slot = world.ctx.aux_tasks[SLOT]
-        chosen = dict(slot["defaults"])
-        dream.register(world.ctx)  # registers the idle task; may re-register the slot
-        world.ctx.aux_tasks[SLOT]["defaults"].clear()
-        world.ctx.aux_tasks[SLOT]["defaults"].update(chosen)
-        (name,) = world.ctx.idle_tasks
-        world.message = world.ctx.fire_idle_task(name) or ""
-        world.exit_code = None
 
 
 @when("Dream Mode status is requested")
@@ -289,21 +295,6 @@ def run_fails(world):
     assert world.exit_code not in (None, 0)
 
 
-@then("the run is refused with a warning that the route for the consolidation slot cannot be guaranteed")
-def run_refused_for_route(world):
-    if world.exit_code is not None:  # manual and dry runs exit non-zero; a scheduled run has no exit code
-        assert world.exit_code != 0
-    output = _refusal_output(world)
-    assert SLOT in output and "guarantee" in output
-
-
-@then("the run is refused with a warning that a fallback cannot be excluded for the consolidation slot")
-def run_refused_for_fallback(world):
-    assert world.exit_code not in (None, 0)
-    output = (world.stdout + world.stderr).lower()
-    assert SLOT in output and "fallback" in output
-
-
 @then("the output warns that the model call can incur charges")
 def output_warns_charges(world):
     output = world.stdout.lower()
@@ -313,14 +304,17 @@ def output_warns_charges(world):
 @then("the run is refused with a message naming the consolidation slot and how to set it")
 def run_refused(world):
     assert world.exit_code not in (None, 0)
-    message = (world.stdout + world.stderr).lower()
+    message = _refusal_output(world)
     assert SLOT in message
     assert "auxiliary" in message and ("set" in message or "configure" in message)
 
 
 @then(parsers.parse("exactly {count:d} model call was made"))
 @then(parsers.parse("exactly {count:d} model calls were made"))
+@then(parsers.parse("exactly {count:d} model request was made"))
+@then(parsers.parse("exactly {count:d} model requests were made"))
 def model_call_count(world, count):
+    # Every physical request counts, including Hermes transient retries and fallback attempts.
     assert len(world.ctx.llm.calls) == count
 
 
@@ -333,9 +327,10 @@ def calls_use_slot(world):
 @then("no model call used the chat model")
 def calls_avoid_chat_model(world):
     chat_provider, chat_model_name = world.chat
+    assert world.ctx.llm.calls, "no model call was made"
     for call in world.ctx.llm.calls:
         assert call.task == SLOT
-        assert call.provider != chat_provider and call.model != chat_model_name
+        assert call.routed_provider != chat_provider and call.routed_model != chat_model_name
 
 
 @then("active memory is unchanged")
@@ -380,6 +375,41 @@ def output_names_slot(world, provider, model):
     assert provider in world.stdout and model in world.stdout
 
 
+@then(parsers.parse('the output names the configured fallback provider "{provider}" and model "{model}"'))
+def output_names_fallback(world, provider, model):
+    assert provider in world.stdout and model in world.stdout
+    assert "fallback" in world.stdout.lower()
+
+
+@then("the output warns that Hermes may fall back to it or to the chat model, which can receive excerpts and incur cost")
+def output_warns_fallback(world):
+    output = world.stdout.lower()
+    assert "fall back" in output or "fallback" in output
+    assert "chat model" in output
+    assert "excerpt" in output
+    assert "cost" in output or "charge" in output
+
+
+@then("the output warns that a fallback model was used")
+def output_warns_fallback_used(world):
+    output = world.stdout.lower()
+    assert "fallback" in output or "fell back" in output
+    assert CHAT_MODEL in world.stdout
+
+
+@then(parsers.parse('the Dream run record names the answering provider "{provider}" and model "{model}"'))
+def run_record_names_answering_model(world, provider, model):
+    props = _last_run_properties(world)
+    assert (props.get("provider"), props.get("model")) == (provider, model)
+
+
+@then(parsers.parse('the Dream run record notes a fallback from the intended model "{model}"'))
+def run_record_notes_fallback(world, model):
+    props = _last_run_properties(world)
+    assert props.get("fellBack") is True
+    assert props.get("intendedModel") == model
+
+
 @then("the output says no Dream Mode model is chosen")
 def output_says_unset(world):
     output = (world.stdout + world.stderr).lower()
@@ -389,7 +419,7 @@ def output_says_unset(world):
 @then(parsers.parse("every model call carried a {timeout:d} second timeout"))
 def calls_carry_timeout(world, timeout):
     assert world.ctx.llm.calls
-    assert all(call.timeout == timeout for call in world.ctx.llm.calls)
+    assert all(call.effective_timeout == timeout for call in world.ctx.llm.calls)
 
 
 @then(parsers.parse('the model received the text of "{first}" and "{second}" as quoted data'))

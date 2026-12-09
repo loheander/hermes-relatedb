@@ -2,8 +2,10 @@ Feature: Dream Mode model routing and transparency
   Dream Mode reads conversation excerpts and proposes consolidations through
   Hermes, on a dedicated auxiliary model slot. The user chooses that model
   explicitly and can always see which provider and model would receive the
-  excerpts. Dream Mode never inherits the chat model and never falls back to
-  another model, paid or not.
+  excerpts, and which fallbacks Hermes may use when that model fails. Dream Mode
+  never starts on the chat model by accident: a slot that is not fully chosen is
+  refused before any call. Hermes may still fall back when the chosen model fails,
+  and the run records which model answered.
 
   Background:
     Given a Dream Mode plugin context with the relatedb-memory plugin registered
@@ -34,14 +36,99 @@ Feature: Dream Mode model routing and transparency
     And a Dream run record is inspectable with outcome "refused"
 
   @pending_56
-  Scenario: A failing model fails the run and is never replaced by another model
+  Scenario: A dry run with no model chosen is refused and calls nothing
+    Given the consolidation slot has no provider or model chosen
+    When Dream Mode runs with --dry-run
+    Then the run is refused with a message naming the consolidation slot and how to set it
+    And exactly 0 model calls were made
+    And active memory is unchanged
+    And a Dream run record is inspectable with outcome "refused"
+
+  @pending_56
+  Scenario: A slot with a provider but no model is refused
+    Given the consolidation slot has provider "dream-cloud" but no model
+    When Dream Mode runs
+    Then the run is refused with a message naming the consolidation slot and how to set it
+    And exactly 0 model calls were made
+    And active memory is unchanged
+    And a Dream run record is inspectable with outcome "refused"
+
+  @pending_56
+  Scenario Outline: A custom provider without a base URL or key is refused
+    Given the consolidation slot has model "dream-small" from provider "<provider>" without a base URL or key
+    When Dream Mode runs
+    Then the run is refused with a message naming the consolidation slot and how to set it
+    And exactly 0 model calls were made
+    And active memory is unchanged
+    And a Dream run record is inspectable with outcome "refused"
+
+    Examples:
+      | provider   |
+      | custom     |
+      | openrouter |
+
+  @pending_56
+  Scenario: A configured fallback is shown and does not stop the run
     Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
-    And the model always fails with "provider unavailable"
-    When Dream Mode runs with 0 retries
+    And a fallback model "fallback-paid" from provider "fallback-cloud" is configured for the consolidation slot
+    And the model returns one valid proposal
+    When Dream Mode runs
+    Then the run succeeds
+    And exactly 1 model call was made
+    And the output names the configured fallback provider "fallback-cloud" and model "fallback-paid"
+    And the output warns that Hermes may fall back to it or to the chat model, which can receive excerpts and incur cost
+
+  @pending_56
+  Scenario: A configured fallback is shown in a dry run
+    Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
+    And a fallback model "fallback-paid" from provider "fallback-cloud" is configured for the consolidation slot
+    And the model returns one valid proposal
+    When Dream Mode runs with --dry-run
+    Then the run succeeds
+    And the output names the configured fallback provider "fallback-cloud" and model "fallback-paid"
+    And the output warns that Hermes may fall back to it or to the chat model, which can receive excerpts and incur cost
+
+  @pending_56
+  Scenario: A configured fallback is shown in status, which sends nothing
+    Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
+    And a fallback model "fallback-paid" from provider "fallback-cloud" is configured for the consolidation slot
+    When Dream Mode status is requested
+    Then exactly 0 model calls were made
+    And the output names the configured fallback provider "fallback-cloud" and model "fallback-paid"
+    And the output warns that Hermes may fall back to it or to the chat model, which can receive excerpts and incur cost
+
+  @pending_56
+  Scenario: A failing slot model falls back and the run completes, recording the model that answered
+    Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
+    And the slot model always fails with "provider unavailable"
+    And the model returns one valid proposal
+    When Dream Mode runs
+    Then the run succeeds
+    And the output warns that a fallback model was used
+    And the Dream run record names the answering provider "chat-cloud" and model "chat-premium"
+    And the Dream run record notes a fallback from the intended model "dream-small"
+    And a Dream run record is inspectable with outcome "completed"
+
+  @pending_56
+  Scenario: A rejected request fails the run, because Hermes never falls back on it
+    Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
+    And the slot model rejects every request with "invalid request"
+    When Dream Mode runs
     Then the run fails
     And exactly 1 model call was made
     And every model call went through the consolidation slot
     And no model call used the chat model
+    And Dream Mode status records the failure "invalid request" for model "dream-small"
+    And active memory is unchanged
+    And a Dream run record is inspectable with outcome "failed"
+
+  @pending_56
+  Scenario: A run fails when the slot model and every fallback fail
+    Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
+    And the slot model always fails with "provider unavailable"
+    And the chat model always fails with "provider unavailable"
+    When Dream Mode runs
+    Then the run fails
     And Dream Mode status records the failure "provider unavailable" for model "dream-small"
     And active memory is unchanged
     And a Dream run record is inspectable with outcome "failed"
@@ -74,42 +161,6 @@ Feature: Dream Mode model routing and transparency
     And a Dream run record is inspectable as a dry run
 
   @pending_56
-  Scenario: A dry run with no model chosen is refused and calls nothing
-    Given the consolidation slot has no provider or model chosen
-    When Dream Mode runs with --dry-run
-    Then the run is refused with a message naming the consolidation slot and how to set it
-    And exactly 0 model calls were made
-    And active memory is unchanged
-    And a Dream run record is inspectable with outcome "refused"
-
-  @pending_56
-  Scenario: A run stops when Hermes cannot guarantee that no fallback is used
-    Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
-    And a fallback model is configured for the consolidation slot
-    When Dream Mode runs
-    Then the run is refused with a warning that a fallback cannot be excluded for the consolidation slot
-    And exactly 0 model calls were made
-    And active memory is unchanged
-    And a Dream run record is inspectable with outcome "refused"
-
-  @pending_56
-  Scenario Outline: A run stops when Hermes cannot guarantee the route, even with no fallback visibly configured
-    Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
-    And no fallback model is configured for the consolidation slot
-    And Hermes cannot guarantee the route for the consolidation slot
-    When Dream Mode runs as a "<mode>" run
-    Then the run is refused with a warning that the route for the consolidation slot cannot be guaranteed
-    And exactly 0 model calls were made
-    And active memory is unchanged
-    And a Dream run record is inspectable with outcome "refused"
-
-    Examples:
-      | mode      |
-      | scheduled |
-      | manual    |
-      | dry run   |
-
-  @pending_56
   Scenario: Status shows the resolved provider and model and sends nothing
     Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
     When Dream Mode status is requested
@@ -124,26 +175,39 @@ Feature: Dream Mode model routing and transparency
     And exactly 0 model calls were made
 
   @pending_56
-  Scenario: A transient failure is retried on the same model, within a bound
+  Scenario: A transient failure is retried on the same model by Hermes, within a bound
     Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
-    And the model times out once and then returns one valid proposal
-    When Dream Mode runs with a 30 second timeout and 2 retries
+    And the slot model times out once and then returns one valid proposal
+    When Dream Mode runs with a 30 second timeout
     Then the run succeeds
-    And exactly 2 model calls were made
+    And exactly 2 model requests were made
     And every model call went through the consolidation slot
+    And no model call used the chat model
     And every model call carried a 30 second timeout
 
   @pending_56
-  Scenario: Retries stop at the bound and the failure is recorded
+  Scenario: Retries stop at the bound, counting the plugin retries and the Hermes retries, and the failure is recorded
     Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
-    And the model always times out
-    When Dream Mode runs with a 30 second timeout and 2 retries
+    And Hermes retries a transient error 1 time on the same model
+    And Hermes has no fallback model available
+    And the slot model always times out
+    When Dream Mode runs with a 30 second timeout and 1 retries
     Then the run fails
-    And exactly 3 model calls were made
+    And exactly 4 model requests were made
     And every model call went through the consolidation slot
-    And no model call used the chat model
+    And every model call carried a 30 second timeout
     And Dream Mode status records the failure "timed out" for model "dream-small"
     And active memory is unchanged
+    And a Dream run record is inspectable with outcome "failed"
+
+  @pending_56
+  Scenario: Hermes does not retry a rate limit on the same model
+    Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
+    And Hermes has no fallback model available
+    And the slot model always fails with a rate limit "too many requests"
+    When Dream Mode runs
+    Then the run fails
+    And exactly 1 model request was made
     And a Dream run record is inspectable with outcome "failed"
 
   @pending_56

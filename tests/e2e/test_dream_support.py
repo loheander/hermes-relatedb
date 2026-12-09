@@ -155,3 +155,116 @@ def test_idle_task_that_raises_still_counts_as_a_run(fake_ctx):
         with pytest.raises(RuntimeError):
             fake_ctx.fire_idle_task("dream")
     assert seen == [0, 1]
+
+
+# -- Hermes v0.23.6 routing, fallback and retries ------------------------------------------------
+
+from dream_support import (  # noqa: E402
+    AuthenticationError,
+    BadRequestError,
+    InternalServerError,
+    ProviderTimeout,
+    RateLimitError,
+)
+
+SLOT = "relatedb_consolidation"
+
+
+def _slot_ctx(fake_ctx, **block):
+    fake_ctx.register_auxiliary_task(SLOT, display_name="D", description="d")
+    fake_ctx.host_config["model"] = {"provider": "chat-cloud", "default": "chat-premium"}
+    if block:
+        fake_ctx.host_config["auxiliary"][SLOT] = block
+    return fake_ctx
+
+
+def _call(ctx):
+    return ctx.llm.complete_structured(instructions="a", input=["x"], json_mode=True, task=SLOT)
+
+
+def test_registration_stores_what_hermes_stores_and_validates_the_key(fake_ctx):
+    fake_ctx.register_auxiliary_task(SLOT, display_name="D", description="d", defaults={"timeout": 90})
+    config = fake_ctx.effective_task_config(SLOT)
+    assert (config["provider"], config["model"], config["timeout"]) == ("auto", "", 90)
+    with pytest.raises(ValueError):
+        fake_ctx.register_auxiliary_task("bad key", display_name="D", description="d")
+
+
+def test_user_config_overrides_plugin_defaults_without_touching_them(fake_ctx):
+    _slot_ctx(fake_ctx, provider="p", model="m")
+    assert fake_ctx.effective_task_config(SLOT)["model"] == "m"
+    assert fake_ctx.aux_tasks[SLOT]["defaults"] == {}
+    resolved = fake_ctx.resolve_task(SLOT)
+    assert (resolved.provider, resolved.model) == ("p", "m")
+    assert fake_ctx.llm.calls == []
+
+
+def test_unset_slot_is_answered_by_the_chat_model(fake_ctx):
+    _slot_ctx(fake_ctx)
+    assert fake_ctx.resolve_task(SLOT).provider == "auto"
+    fake_ctx.llm.script({})
+    result = _call(fake_ctx)
+    assert (result.provider, result.model) == ("chat-cloud", "chat-premium")
+
+
+def test_provider_without_model_sends_the_chat_model_name(fake_ctx):
+    _slot_ctx(fake_ctx, provider="dream-cloud")
+    fake_ctx.llm.script({})
+    _call(fake_ctx)
+    call = fake_ctx.llm.calls[0]
+    assert (call.routed_provider, call.routed_model) == ("dream-cloud", "chat-premium")
+
+
+def test_custom_provider_without_credentials_uses_the_chat_model(fake_ctx):
+    _slot_ctx(fake_ctx, provider="custom", model="dream-small")
+    fake_ctx.llm.script({})
+    assert _call(fake_ctx).model == "chat-premium"
+    fake_ctx.host_config["auxiliary"][SLOT]["base_url"] = "http://localhost:1"
+    fake_ctx.llm.script({})
+    assert _call(fake_ctx).model == "dream-small"
+
+
+def test_effective_timeout_is_argument_then_slot_then_default(fake_ctx):
+    _slot_ctx(fake_ctx, provider="p", model="m")
+    for _ in range(2):
+        fake_ctx.llm.script({})
+    _call(fake_ctx)
+    fake_ctx.llm.complete_structured(instructions="a", input=[], json_mode=True, task=SLOT, timeout=5)
+    assert [c.effective_timeout for c in fake_ctx.llm.calls] == [60.0, 5.0]
+
+
+def test_transient_error_is_retried_on_the_same_model_then_falls_back_to_the_chat_model(fake_ctx):
+    _slot_ctx(fake_ctx, provider="dream-cloud", model="dream-small")
+    fake_ctx.llm.route_fails("dream-cloud", "dream-small", InternalServerError("boom")).script({})
+    result = _call(fake_ctx)
+    assert [(c.routed_provider, c.routed_model) for c in fake_ctx.llm.calls] == [
+        ("dream-cloud", "dream-small")] * 3 + [("chat-cloud", "chat-premium")]
+    assert (result.provider, result.model) == ("chat-cloud", "chat-premium")
+
+
+def test_task_fallback_chain_comes_before_the_chat_model_and_rate_limit_is_not_retried(fake_ctx):
+    _slot_ctx(fake_ctx, provider="dream-cloud", model="dream-small",
+              fallback_chain=[{"provider": "fb", "model": "fb-paid"}])
+    fake_ctx.llm.route_fails("dream-cloud", "dream-small", RateLimitError("slow down")).script({})
+    result = _call(fake_ctx)
+    assert [c.routed_model for c in fake_ctx.llm.calls] == ["dream-small", "fb-paid"]
+    assert result.model == "fb-paid"
+
+
+def test_failure_with_no_fallback_available_raises_the_primary_error_after_retries(fake_ctx):
+    _slot_ctx(fake_ctx, provider="dream-cloud", model="dream-small")
+    fake_ctx.host_config["model"]["provider"] = ""  # no main provider: no implicit fallback
+    fake_ctx.host_config["auxiliary"]["transient_retries"] = 1
+    fake_ctx.llm.route_fails("dream-cloud", "dream-small", ProviderTimeout("timed out"))
+    with pytest.raises(ProviderTimeout):
+        _call(fake_ctx)
+    assert len(fake_ctx.llm.calls) == 2
+
+
+@pytest.mark.parametrize("error", [BadRequestError("bad"), AuthenticationError("denied")])
+def test_400_and_401_never_fall_back(fake_ctx, error):
+    _slot_ctx(fake_ctx, provider="dream-cloud", model="dream-small")
+    fake_ctx.llm.route_fails("dream-cloud", "dream-small", error)
+    with pytest.raises(type(error)):
+        _call(fake_ctx)
+    assert len(fake_ctx.llm.calls) == 1

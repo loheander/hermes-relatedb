@@ -66,6 +66,44 @@ Feature: Corrections win, conflicts stay visible, and Dream Mode applies changes
     And fact "f-db-old" is still open and unchanged
     And the rolled-back run is still visible in the run history as rolled back
 
+  Scenario: Rollback leaves a newer explicit correction in effect
+    Given an open fact "f-db-old" in slot "project/alpha/database" saying "Alpha uses MySQL."
+    And Dream Mode is enabled with 1 unprocessed episode in which the user says Alpha moved to PostgreSQL
+    And a completed Dream run corrected "f-db-old" to "Alpha uses PostgreSQL."
+    And the user explicitly corrected slot "project/alpha/database" to "Alpha uses SQLite."
+    When the user rolls back that run
+    Then the Dream-derived fact "Alpha uses PostgreSQL." is closed
+    And fact "f-db-old" is still closed
+    And the explicit correction is still open
+    And recall for "which database does Alpha use" shows "Alpha uses SQLite."
+    And recall for "which database does Alpha use" does not show "Alpha uses PostgreSQL."
+    And recall for "which database does Alpha use" does not show "Alpha uses MySQL."
+
+  Scenario: Rollback with no newer decision leaves the slot without a confirmed decision
+    Given an open fact "f-db-old" in slot "project/alpha/database" saying "Alpha uses MySQL."
+    And Dream Mode is enabled with 1 unprocessed episode in which the user says Alpha moved to PostgreSQL
+    And a completed Dream run corrected "f-db-old" to "Alpha uses PostgreSQL."
+    When the user rolls back that run
+    And a fresh session starts
+    Then recall for "which database does Alpha use" says "No confirmed decision"
+    And recall for "which database does Alpha use" does not show "Alpha uses MySQL."
+    And recall for "which database does Alpha use" does not show "Alpha uses PostgreSQL."
+    And fact "f-db-old" is still closed
+    And relatedb_as_of for slot "project/alpha/database" on "2026-01-02T00:00:00Z" still returns "Alpha uses MySQL."
+
+  Scenario: A stale proposal survives a restart and is re-evaluated
+    Given an open fact "f-db-old" in slot "project/alpha/database" saying "Alpha uses MySQL."
+    And an open fact "f-lang-old" in slot "project/alpha/language" saying "Alpha is written in Ruby."
+    And Dream Mode is enabled with 2 unprocessed episodes
+    When Dream Mode runs, the model proposes a database fact and a language fact, and the user corrects slot "project/alpha/database" to "Alpha uses PostgreSQL." while the run is in flight
+    Then the database proposal is rejected as stale in the run history
+    And the language proposal is applied
+    When the process restarts with a fresh provider and store handle
+    And Dream Mode runs again with the model re-proposing the database fact
+    Then the second run re-evaluated the database proposal and rejected it as "contradicts_explicit_correction"
+    And the second run did not apply the language proposal again
+    And the user's correction is preserved and still open
+
   Scenario: Correction detection from the model is applied
     Given an open fact "f-db-old" in slot "project/alpha/database" saying "Alpha uses MySQL."
     And Dream Mode is enabled with 1 unprocessed episode in which the user says Alpha moved to PostgreSQL

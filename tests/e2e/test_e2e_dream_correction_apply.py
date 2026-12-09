@@ -248,6 +248,15 @@ def completed_run_derived_fact(world, text, slot):
     world.run_id, world.derived_slot, world.derived_text = run["id"], slot, text
 
 
+@given(parsers.parse('a completed Dream run corrected "{target}" to "{text}"'))
+def completed_run_corrected(world, target, text):
+    _script(world, {"kind": "correction", "corrects": [target], "text": text, "certainty": "clear"})
+    _dream(world)
+    run = _latest_run(world)
+    assert run["outcome"] == "completed" and run["applied"] and not run["rejected"], run
+    world.run_id = run["id"]
+
+
 # -- When ---------------------------------------------------------------------
 
 
@@ -312,6 +321,14 @@ def user_rolls_back(world):
     code = cli.main(["dream", "--rollback", world.run_id], ctx=world.ctx, embedder=world.embedder,
                     provider=_provider(world))
     assert code == 0
+
+
+@when("a fresh session starts")
+@when("the process restarts with a fresh provider and store handle")
+def restart_process(world):
+    world.provider.shutdown()
+    world.provider = None
+    _provider(world)  # a new provider opens a new store handle on the same data
 
 
 @when(parsers.parse('Dream Mode runs and the model proposes a correction of "{target}" to "{text}"'))
@@ -474,3 +491,46 @@ def no_new_fact(world):
     run = _latest_run(world)
     assert run["applied"] == [], run
     assert _query(world, "MATCH (f:Fact) WHERE f.origin = 'dream' RETURN f.id AS id") == []
+
+
+@then(parsers.parse('recall for "{query}" says "{phrase}"'))
+def recall_says(world, query, phrase):
+    assert phrase in _recall(world, query), world.recalled[query]
+
+
+@then(parsers.parse('the Dream-derived fact "{text}" is closed'))
+def dream_fact_closed(world, text):
+    rows = _query(world, "MATCH (f:Fact {text: $t}) RETURN f.origin AS origin, f.closedAt AS closed", t=text)
+    assert rows and all(r["origin"] == "dream" and r["closed"] is not None for r in rows), rows
+
+
+@then(parsers.parse('fact "{fact_id}" is still closed'))
+def fact_still_closed(world, fact_id):
+    rows = _query(world, "MATCH (f:Fact {id: $id}) RETURN f.closedAt AS closed", id=fact_id)
+    assert rows and rows[0]["closed"] is not None, rows
+
+
+@then("the explicit correction is still open")
+def explicit_correction_open(world):
+    rows = _query(world, "MATCH (f:Fact {id: $id}) RETURN f.closedAt AS closed, f.origin AS origin", id=world.correction_id)
+    assert rows and rows[0]["closed"] is None and rows[0]["origin"] == "correction", rows
+
+
+@then(parsers.parse('relatedb_as_of for slot "{slot}" on "{on}" still returns "{text}"'))
+def history_still_readable(world, slot, on, text):
+    out = json.loads(_provider(world).handle_tool_call("relatedb_as_of", {"slot": slot, "on": on}))
+    assert text in out["trueOn"] and text in out["believedOn"], out
+
+
+@then(parsers.parse('the second run re-evaluated the database proposal and rejected it as "{reason}"'))
+def second_run_reevaluated(world, reason):
+    runs = _runs(world)
+    assert len(runs) == 2, runs
+    assert [r["reason"] for r in _rejections(runs[-1], "Alpha uses MariaDB.")] == [reason], runs[-1]
+
+
+@then("the second run did not apply the language proposal again")
+def second_run_no_language(world):
+    run = _latest_run(world)
+    assert not any(a["proposal"].get("text") == "Alpha is written in Python." for a in run["applied"]), run
+    assert len(_query(world, "MATCH (f:Fact {text: 'Alpha is written in Python.'}) RETURN f.id AS id")) == 1

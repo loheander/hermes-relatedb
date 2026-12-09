@@ -1,4 +1,4 @@
-.PHONY: test sync install setup-git index-specs
+.PHONY: test sync install index-specs
 
 PLUGIN_NAME := relatedb-memory
 PLUGIN_FILES := plugin.yaml __init__.py config_schema.py cli.py README.md relatedb_memory skills
@@ -25,10 +25,6 @@ install:
 		exit 1; \
 	fi
 
-# Render the committed Relate graph snapshot readably in `git diff` (needs jq).
-setup-git:
-	git config diff.relate-json.textconv "jq ."
-
-# Refresh docs/context-graph/ from docs/adr/, specs/ and the package modules.
-index-specs: setup-git
+# Build docs/context-graph/ (gitignored, ADR-0015) from docs/adr/, specs/ and the package modules.
+index-specs:
 	uv run python tools/index_specs.py

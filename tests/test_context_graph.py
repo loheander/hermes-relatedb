@@ -110,8 +110,9 @@ def test_chunk_excerpt_is_capped(repo: Path):
     assert lengths and max(lengths) <= 160
 
 
-def test_committed_store_is_current_and_covers_amendment():
-    store = ROOT / "docs" / "context-graph"
+def test_built_store_is_current_and_covers_amendment(tmp_path: Path):
+    store = tmp_path / "context-graph"
+    index_specs.index(ROOT, store)
     desired = index_specs.build_desired(ROOT)
     assert index_specs.is_current(store, desired)
     assert any(r[2] == "SUPERSEDES" and r[4] is True for r in desired["rels"])
@@ -120,10 +121,13 @@ def test_committed_store_is_current_and_covers_amendment():
     assert "0003" not in set(numbers)
 
 
-def test_repo_conventions_for_git_diff():
-    assert "docs/context-graph/graph.json diff=relate-json" in (ROOT / ".gitattributes").read_text()
+def test_store_is_a_gitignored_build_artifact():
+    assert "docs/context-graph/" in (ROOT / ".gitignore").read_text().splitlines()
+    tracked = subprocess.run(
+        ["git", "ls-files", "docs/context-graph"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    assert tracked == ""
     make = (ROOT / "Makefile").read_text()
-    assert 'git config diff.relate-json.textconv "jq ."' in make
     assert "index-specs:" in make and "tools/index_specs.py" in make
     agents = (ROOT / "AGENTS.md").read_text()
     assert "--read-only=live" in agents and "read-only" in agents and "make index-specs" in agents

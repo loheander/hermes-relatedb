@@ -2,16 +2,17 @@
 """Index repository ADRs, specs and modules into a Relate directory store.
 
 The store at ``docs/context-graph/`` is created with the ``json`` snapshot
-codec so ``graph.json`` is reviewable in ``git diff`` (see ADR-0004).
+codec (see ADR-0004). It is a gitignored build artifact (ADR-0015): it is
+never committed, and ``--query`` rebuilds it before reading.
 
 The indexer is idempotent. It derives the desired graph from the Markdown and
 Python sources, compares it with the stored graph through a read-only
 connection, and opens a writer only when they differ. Writes use ``MERGE``.
 
 Usage:
-    python tools/index_specs.py                    # refresh the store
+    python tools/index_specs.py                    # build or refresh the store
     python tools/index_specs.py --check            # exit 1 if the store is stale
-    python tools/index_specs.py --query active-adrs
+    python tools/index_specs.py --query active-adrs  # rebuilds, then queries
     python tools/index_specs.py --query chain --target ADR-0001
     python tools/index_specs.py --query blast --target relatedb_memory.store
 """
@@ -383,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.query:
+        index(args.root, args.store)  # the store is a gitignored build artifact; rebuild before reading
         print(json.dumps(run_query(args.store, args.query, args.target), indent=2))
         return 0
     if args.check:

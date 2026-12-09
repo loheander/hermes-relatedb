@@ -196,6 +196,9 @@ class FakePluginContext:
         self.aux_tasks: dict[str, dict[str, Any]] = {}
         self.idle_tasks: dict[str, IdleTaskSpec] = {}
         self.llm = FakeLlm(self.aux_tasks, plugin_id)
+        # Switch for 'the host cannot guarantee that no fallback is used'; independent of any
+        # configured fallback. Nothing in the fake reads it: the code under test does.
+        self.no_fallback_guaranteed = True
         self._runs: dict[str, tuple[Optional[datetime], int]] = {}
 
     def register_idle_task(

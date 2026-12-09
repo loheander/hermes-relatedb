@@ -16,18 +16,30 @@ ADR-0010, open to review together with the feature file)::
       - dream --status [--path <store>]
       ``ctx`` is the Hermes plugin context; Dream calls go through
       ``ctx.llm.complete_structured(..., task="relatedb_consolidation")``.
+    scheduled runs
+      - ``dream.register(ctx)`` registers the idle task when the profile
+        config has ``dream: true``; firing it runs the same lifecycle
+    graph
+      - every run, including refused and failed ones, is recorded as a
+        ``(:DreamRun)`` node with ``outcome`` (``completed``, ``skipped``,
+        ``failed``, ``refused``), ``dryRun`` and ``error`` (ADR-0009, ADR-0010)
 
 Simulation notes. The fake context does not model the user's Hermes config, so
 "the slot resolves to a model" is simulated by writing ``provider`` and
 ``model`` into the registered task's ``defaults``; an unset slot has empty
 defaults. A configured fallback is simulated by writing a ``fallback`` entry
-into the same ``defaults`` (the real source is open question 2 of ADR-0010). The batch is the ``--limit`` oldest episodes. Episodes are sent as
+into the same ``defaults`` (the real source is open question 2 of ADR-0010). "Hermes cannot guarantee the
+route" is a separate switch, ``ctx.no_fallback_guaranteed = False`` (the host
+reports no no-fallback guarantee); it is independent of ``defaults["fallback"]``.
+"Active memory" is every node except ``(:DreamRun)`` plus the apply checkpoint
+(the ``checkpointAfter`` of the last completed, non-dry run). The batch is the ``--limit`` oldest episodes. Episodes are sent as
 ``input`` items that are mappings with ``id`` and ``text`` keys.
 """
 
 from __future__ import annotations
 
 import json
+import yaml
 from types import SimpleNamespace
 
 import pytest
@@ -42,7 +54,12 @@ CHAT_PROVIDER = "chat-cloud"
 CHAT_MODEL = "chat-premium"
 PROPOSAL = {"proposals": [{"summary": "Note a preference", "episodes": ["ep-1"]}]}
 FACT_TEXT = "Ada works at Orchid Labs"
-NODE_COUNT = "MATCH (n) RETURN count(n) AS n"
+ACTIVE_NODES = "MATCH (n) WHERE NOT n:DreamRun RETURN labels(n) AS l, properties(n) AS p"
+CHECKPOINT = (
+    "MATCH (r:DreamRun) WHERE r.dryRun = false AND r.outcome = 'completed' "
+    "RETURN r.checkpointAfter AS c ORDER BY r.startedAt"
+)
+RUNS = "MATCH (r:DreamRun) RETURN r.outcome AS outcome, r.dryRun AS dry_run, r.startedAt AS started ORDER BY r.startedAt"
 
 
 @pytest.fixture
@@ -53,7 +70,8 @@ def world(tmp_path, fake_ctx):
         exit_code=None,
         stdout="",
         stderr="",
-        nodes_before=None,
+        active_before=None,
+        message="",
         chat=(CHAT_PROVIDER, CHAT_MODEL),
     )
     return state
@@ -67,9 +85,21 @@ def _store(world):
     return RelateStore.open(cfg, embedding_dim=4)
 
 
-def _node_count(world) -> int:
+def _active_memory(world):
+    """Open facts, profile proposals and the apply checkpoint; DreamRun audit records are ignored."""
     with _store(world) as store:
-        return int(store.run(NODE_COUNT)[0]["n"])
+        nodes = sorted(json.dumps([row["l"], row["p"]], sort_keys=True, default=str) for row in store.run(ACTIVE_NODES))
+        checkpoints = [row["c"] for row in store.run(CHECKPOINT)]
+    return nodes, (checkpoints[-1] if checkpoints else None)
+
+
+def _dream_runs(world):
+    with _store(world) as store:
+        return store.run(RUNS)
+
+
+def _refusal_output(world) -> str:
+    return " ".join(str(part) for part in (world.stdout, world.stderr, world.message)).lower()
 
 
 def _run_cli(world, capsys, *argv):
@@ -132,7 +162,7 @@ def store_with_episodes(world, datatable):
             valid_from="2026-03-01T00:00:00Z", recorded_at="2026-03-01T00:00:00Z",
             episode_id=rows[0][0], about=["ada"], embedding=[1.0, 0.0, 0.0, 0.0],
         )
-    world.nodes_before = _node_count(world)
+    world.active_before = _active_memory(world)
 
 
 @given(parsers.parse('the Hermes chat model is "{model}" from provider "{provider}"'))
@@ -148,6 +178,16 @@ def slot_resolves(world, model, provider):
 @given("a fallback model is configured for the consolidation slot")
 def slot_has_fallback(world):
     world.ctx.aux_tasks[SLOT]["defaults"]["fallback"] = {"provider": "fallback-cloud", "model": "fallback-paid"}
+
+
+@given("no fallback model is configured for the consolidation slot")
+def slot_has_no_fallback(world):
+    assert "fallback" not in world.ctx.aux_tasks[SLOT]["defaults"]
+
+
+@given("Hermes cannot guarantee the route for the consolidation slot")
+def route_not_guaranteed(world):
+    world.ctx.no_fallback_guaranteed = False
 
 
 @given("the consolidation slot has no provider or model chosen")
@@ -203,6 +243,34 @@ def run_dream_dry_run(world, capsys):
     _run_cli(world, capsys, "--dry-run")
 
 
+@when(parsers.parse('Dream Mode runs as a "{mode}" run'))
+def run_dream_as_mode(world, capsys, monkeypatch, mode):
+    if mode == "manual":
+        _run_cli(world, capsys)
+    elif mode == "dry run":
+        _run_cli(world, capsys, "--dry-run")
+    else:
+        assert mode == "scheduled"
+        from relatedb_memory import config as relatedb_config
+        from relatedb_memory import dream
+
+        home = world.store_dir.parent
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / relatedb_config.CONFIG_FILENAME).write_text(
+            yaml.safe_dump({"memory": {relatedb_config.PROVIDER_NAME: {
+                "dream": True, "db_path": str(world.store_dir), "snapshot_format": "json"}}}),
+            encoding="utf-8",
+        )
+        slot = world.ctx.aux_tasks[SLOT]
+        chosen = dict(slot["defaults"])
+        dream.register(world.ctx)  # registers the idle task; may re-register the slot
+        world.ctx.aux_tasks[SLOT]["defaults"].clear()
+        world.ctx.aux_tasks[SLOT]["defaults"].update(chosen)
+        (name,) = world.ctx.idle_tasks
+        world.message = world.ctx.fire_idle_task(name) or ""
+        world.exit_code = None
+
+
 @when("Dream Mode status is requested")
 def request_status(world, capsys):
     _run_cli(world, capsys, "--status")
@@ -219,6 +287,14 @@ def run_succeeds(world):
 @then("the run fails")
 def run_fails(world):
     assert world.exit_code not in (None, 0)
+
+
+@then("the run is refused with a warning that the route for the consolidation slot cannot be guaranteed")
+def run_refused_for_route(world):
+    if world.exit_code is not None:  # manual and dry runs exit non-zero; a scheduled run has no exit code
+        assert world.exit_code != 0
+    output = _refusal_output(world)
+    assert SLOT in output and "guarantee" in output
 
 
 @then("the run is refused with a warning that a fallback cannot be excluded for the consolidation slot")
@@ -262,9 +338,28 @@ def calls_avoid_chat_model(world):
         assert call.provider != chat_provider and call.model != chat_model_name
 
 
-@then("the store has no consolidation proposals")
-def store_unchanged(world):
-    assert _node_count(world) == world.nodes_before
+@then("active memory is unchanged")
+def active_memory_unchanged(world):
+    assert _active_memory(world) == world.active_before
+
+
+@then("a Dream run record is inspectable")
+def run_record_inspectable(world):
+    assert _dream_runs(world), "no DreamRun node was written"
+
+
+@then(parsers.parse('a Dream run record is inspectable with outcome "{outcome}"'))
+def run_record_has_outcome(world, outcome):
+    runs = _dream_runs(world)
+    assert runs, "no DreamRun node was written"
+    assert runs[-1]["outcome"] == outcome
+
+
+@then("a Dream run record is inspectable as a dry run")
+def run_record_is_dry_run(world):
+    runs = _dream_runs(world)
+    assert runs, "no DreamRun node was written"
+    assert runs[-1]["dry_run"] is True
 
 
 @then(parsers.parse('Dream Mode status records the failure "{message}" for model "{model}"'))

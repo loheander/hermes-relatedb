@@ -11,7 +11,7 @@ ADR-0013 (Proposed); wording changes in the feature file are the review surface:
     provider.dream_proposals() -> list[dict]   # {"id", "target": "USER.md", "text", "status"}
     provider.approve_dream_proposal(id)        # the only path that writes USER.md
     provider.dream_context() -> str            # maintained context for the session's scope
-    provider.dream_runs() -> list[dict]        # {"stored": [...], "rejected": [{"text", "reason", ...}]}
+    (:DreamRun {rejected})                     # run history, ADR-0009; rejected is a JSON list of {"reason", "proposal"}
     provider.handle_tool_call("relatedb_as_of", {"slot": "dream/<scope>/<topic>", "on": ...})
 
 The language model is scripted through the fake Hermes context from the
@@ -252,10 +252,13 @@ def no_proposal_mentions(world, text):
 
 @then(parsers.parse('the run history records "{text}" as rejected with reason "{reason}"'))
 def history_records_rejection(world, text, reason):
-    runs = _admin(world).dream_runs()
-    rejected = [item for run in runs for item in run["rejected"]]
-    assert any(item["text"] == text and item["reason"] == reason for item in rejected)
-    assert all(text != item["text"] for run in runs for item in run["stored"])
+    rows = _admin(world).store.run("MATCH (r:DreamRun) RETURN r.rejected AS rejected")
+    rejected = [item for row in rows for item in json.loads(row["rejected"] or "[]")]
+    assert any(item["reason"] == reason and item["proposal"].get("text") == text for item in rejected)
+    stored = _admin(world).store.run(
+        "MATCH (f:Fact) WHERE f.text = $text AND f.closedAt IS NULL RETURN f.text AS text", text=text
+    )
+    assert stored == []
 
 
 @then(parsers.parse('one USER.md proposal contains "{text}"'))

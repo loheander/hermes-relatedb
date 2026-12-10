@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -147,3 +148,37 @@ def test_dream_off_registers_nothing(profile_home):
     ctx.register_idle_task = lambda *a, **k: ctx.idle.append(a)
     dream.register(ctx)
     assert ctx.aux == [] and ctx.idle == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "same"),
+    [
+        ("dream-cloud", "dream-small", True),
+        ("dream-cloud", "dream-small-2026-01-01", True),
+        ("dream-cloud", "vendor/dream-small", True),
+        ("dream-cloud", "fallback-paid", False),
+        ("chat-cloud", "dream-small", False),
+        ("chat-cloud", "chat-premium", False),
+    ],
+)
+def test_canonical_model_ids_are_not_a_fallback(provider, model, same):
+    assert dream.same_route("dream-cloud", "dream-small", provider, model) is same
+
+
+def test_run_answered_with_a_canonical_id_does_not_record_a_fallback(profile_home, monkeypatch):
+    sys.path.insert(0, str(Path(__file__).parent / "e2e"))
+    from dream_support import FakePluginContext
+    from relatedb_memory.embedder import FakeEmbedder
+    from relatedb_memory.store import RelateStore
+    from relatedb_memory.config import resolve_config
+
+    monkeypatch.setenv("RELATEDB_DREAM", "true")
+    ctx = FakePluginContext()
+    ctx.host_config["auxiliary"][TASK_KEY] = {"provider": "dream-cloud", "model": "dream-small"}
+    ctx.llm.script({"proposals": []}, model="dream-small-2026-01-01")
+    with RelateStore.open(resolve_config(str(profile_home)), embedding_dim=4) as store:
+        store.record_episode(episode_id="ep-1", session="s1", kind="message", at="2026-03-01T00:00:00Z", text="hi")
+    result = dream.run_dream(ctx, mode="manual", embedder=FakeEmbedder(dim=4))
+    assert result.outcome == "completed" and result.fell_back is False
+    assert result.model == "dream-small-2026-01-01"
+    assert not any("Hermes used the fallback" in line for line in result.report)

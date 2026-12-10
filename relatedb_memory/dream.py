@@ -565,7 +565,7 @@ def _run(
         provider = _text_or(getattr(result, "provider", None), route.provider)
         model = _text_or(getattr(result, "model", None), route.model)
         answered = {"provider": provider, "model": model}
-        if (provider, model) != (route.provider, route.model):
+        if not same_route(route.provider, route.model, provider, model):
             answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
             report.append(
                 f"Warning: the chosen model {route.model} ({route.provider}) failed and Hermes used the fallback "
@@ -622,6 +622,24 @@ def _run(
         provider=answered["provider"], model=answered["model"], fell_back=fell_back,
         intended_model=route.model, report=report,
     )
+
+
+def _bare_model(model: str) -> str:
+    return model.strip().lower().rsplit("/", 1)[-1]
+
+
+def same_route(intended_provider: str, intended_model: str, provider: str, model: str) -> bool:
+    """Whether the answer came from the chosen route rather than a Hermes fallback.
+
+    Hermes reports the provider of the route it used, but the model as the provider's
+    canonical id, which may add a vendor prefix or a version suffix
+    (``gpt-4o-mini`` answers as ``gpt-4o-mini-2024-07-18``). Such a variant of the
+    intended model on the intended provider is not a fallback.
+    """
+    if provider.strip().lower() != intended_provider.strip().lower():
+        return False
+    want, got = _bare_model(intended_model), _bare_model(model)
+    return got == want or (got.startswith(want) and got[len(want):len(want) + 1] in ("-", ":", "@", "."))
 
 
 def _text_or(value: Any, default: str) -> str:

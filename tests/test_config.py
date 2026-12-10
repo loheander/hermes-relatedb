@@ -397,3 +397,26 @@ def test_dream_defaults_env_and_validation(tmp_path):
                 {"RELATEDB_DREAM_MIN_IDLE_HOURS": "-1"}, {"RELATEDB_DREAM_BATCH_SIZE": "0"}):
         with pytest.raises(ValueError, match="dream"):
             resolve(tmp_path, env)
+
+
+def test_dream_fallback_default_env_yaml_and_validation(tmp_path):
+    assert resolve(tmp_path, {}).dream_fallback == cfg.DEFAULT_DREAM_FALLBACK == "allow"
+    assert resolve(tmp_path, {"RELATEDB_DREAM_FALLBACK": " Refuse "}).dream_fallback == "refuse"
+    write_cfg(tmp_path, {"dream_fallback": "refuse"})
+    assert resolve(tmp_path, {}).dream_fallback == "refuse"
+    assert resolve(tmp_path, {"RELATEDB_DREAM_FALLBACK": "allow"}).dream_fallback == "allow"
+    for bad in ("deny", "strict", "true"):
+        with pytest.raises(ValueError, match="dream_fallback"):
+            resolve(tmp_path, {"RELATEDB_DREAM_FALLBACK": bad})
+    assert cfg.validate_values({"dream_fallback": "REFUSE"}) == {"dream_fallback": "refuse"}
+    with pytest.raises(ValueError, match="dream_fallback"):
+        cfg.validate_values({"dream_fallback": "maybe"})
+
+
+def test_dream_fallback_offered_in_setup_and_dashboard(plugin_module, schema_module):
+    fields = {f["key"]: f for f in plugin_module.RelateDBMemoryProvider().get_config_schema()}
+    assert fields["dream_fallback"]["choices"] == ["allow", "refuse"]
+    assert fields["dream_fallback"]["default"] == cfg.DEFAULT_DREAM_FALLBACK
+    dashboard = {f.key: f for f in schema_module.CONFIG_SCHEMA.fields}["dream_fallback"]
+    assert dashboard.default == cfg.DEFAULT_DREAM_FALLBACK and dashboard.group == "Dream Mode"
+    assert {o.value for o in dashboard.options} == set(cfg.DREAM_FALLBACK_MODES)

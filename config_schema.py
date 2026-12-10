@@ -136,5 +136,21 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             description="Most episodes one Dream run reads; the rest wait for the next run.",
             group="Dream Mode",
         ),
+        ProviderField(
+            key="dream_fallback",
+            label="Dream model fallback",
+            kind=KIND_SELECT,
+            default="allow",
+            description=(
+                "What happens when the Dream Mode model fails. Allow lets Hermes fall back to another model, "
+                "which then receives the excerpts. Refuse (strict route mode) fails the run instead and "
+                "refuses to start when no fallback can be excluded."
+            ),
+            options=(
+                ProviderFieldOption("allow", "Allow fallback", "Hermes may answer with a fallback model (v1 behaviour)."),
+                ProviderFieldOption("refuse", "Refuse fallback", "Excerpts reach only the chosen model, or the run fails."),
+            ),
+            group="Dream Mode",
+        ),
     ),
 )

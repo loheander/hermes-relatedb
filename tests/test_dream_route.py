@@ -156,6 +156,11 @@ def test_dream_off_registers_nothing(profile_home):
         ("dream-cloud", "dream-small", True),
         ("dream-cloud", "dream-small-2026-01-01", True),
         ("dream-cloud", "vendor/dream-small", True),
+        ("dream-cloud", "dream-small-20260101", True),
+        ("dream-cloud", "dream-small:latest", True),
+        ("dream-cloud", "dream-small-fast", False),
+        ("dream-cloud", "dream-small.1", False),
+        ("dream-cloud", "dream-small-mini-2026-01-01", False),
         ("dream-cloud", "fallback-paid", False),
         ("chat-cloud", "dream-small", False),
         ("chat-cloud", "chat-premium", False),
@@ -163,6 +168,11 @@ def test_dream_off_registers_nothing(profile_home):
 )
 def test_canonical_model_ids_are_not_a_fallback(provider, model, same):
     assert dream.same_route("dream-cloud", "dream-small", provider, model) is same
+
+
+def test_answer_naming_a_configured_fallback_is_a_fallback():
+    chain = (("dream-cloud", "dream-small:cheap"),)
+    assert dream.same_route("dream-cloud", "dream-small", "dream-cloud", "dream-small:cheap", chain) is False
 
 
 def test_run_answered_with_a_canonical_id_does_not_record_a_fallback(profile_home, monkeypatch):

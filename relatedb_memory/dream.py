@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -565,7 +566,7 @@ def _run(
         provider = _text_or(getattr(result, "provider", None), route.provider)
         model = _text_or(getattr(result, "model", None), route.model)
         answered = {"provider": provider, "model": model}
-        if not same_route(route.provider, route.model, provider, model):
+        if not same_route(route.provider, route.model, provider, model, route.fallback_chain):
             answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
             report.append(
                 f"Warning: the chosen model {route.model} ({route.provider}) failed and Hermes used the fallback "
@@ -628,18 +629,32 @@ def _bare_model(model: str) -> str:
     return model.strip().lower().rsplit("/", 1)[-1]
 
 
-def same_route(intended_provider: str, intended_model: str, provider: str, model: str) -> bool:
+#: A provider's canonical id may add a release date or a tag to the requested model, nothing else.
+_CANONICAL_SUFFIX = re.compile(r"^(?:[-@](?:\d{4}-\d{2}-\d{2}|\d{8})|:[a-z0-9._-]+)$")
+
+
+def same_route(
+    intended_provider: str, intended_model: str, provider: str, model: str,
+    fallback_chain: Sequence[tuple[str, str]] = (),
+) -> bool:
     """Whether the answer came from the chosen route rather than a Hermes fallback.
 
     Hermes reports the provider of the route it used, but the model as the provider's
-    canonical id, which may add a vendor prefix or a version suffix
+    canonical id, which may add a vendor prefix, a release date or a tag
     (``gpt-4o-mini`` answers as ``gpt-4o-mini-2024-07-18``). Such a variant of the
-    intended model on the intended provider is not a fallback.
+    intended model on the intended provider is not a fallback, unless it is exactly a
+    configured fallback entry. Any other name, such as ``gpt-4o-mini`` for ``gpt-4o``,
+    is a fallback.
     """
-    if provider.strip().lower() != intended_provider.strip().lower():
+    provider_key = provider.strip().lower()
+    if provider_key != intended_provider.strip().lower():
         return False
     want, got = _bare_model(intended_model), _bare_model(model)
-    return got == want or (got.startswith(want) and got[len(want):len(want) + 1] in ("-", ":", "@", "."))
+    if got == want:
+        return True
+    if any(p.strip().lower() == provider_key and _bare_model(m) == got for p, m in fallback_chain):
+        return False
+    return got.startswith(want) and bool(_CANONICAL_SUFFIX.match(got[len(want):]))
 
 
 def _text_or(value: Any, default: str) -> str:

@@ -148,6 +148,19 @@ The Hermes dashboard shows the same settings, defined in `config_schema.py`. A t
 
 Dream Mode consolidates captured episodes into reviewed facts and profile proposals with the Hermes plugin LLM (auxiliary task `relatedb_consolidation`). It is off by default; with `dream` false, capture and recall behave exactly as without it and nothing registers or calls a model. Each run is recorded as a `(:DreamRun)` node. `hermes relatedb-memory dream` runs it once, `--dry-run` calls the model and applies nothing (the call can incur charges), `--status` reads only. A run against a store that another run holds is refused with "store is busy". See ADR-0009.
 
+Dream Mode never uses the chat model by default. Choose its model in the Hermes `config.yaml`, under the auxiliary slot it registers:
+
+```yaml
+auxiliary:
+  relatedb_consolidation:
+    provider: openrouter        # any Hermes provider, local or cloud
+    model: some/model
+    # base_url, api_key or key_env: required for `custom` and `openrouter`
+    # fallback_chain: [{provider: ..., model: ...}]   # optional
+```
+
+A run, a dry run and the scheduled task refuse before any model call, and record a `refused` `(:DreamRun)`, when the slot has no provider, no model, or is `auto`, or when a `custom` or `openrouter` provider has no `base_url` or credential (Hermes would otherwise answer with the chat model). `dream --status` shows the slot, the resolved provider and model and the configured `fallback_chain` without calling anything. On a timeout, rate limit or server error Hermes may still fall back to the `fallback_chain` or to the chat model; the run report warns about that, and a run answered by a fallback records the answering `provider` and `model`, `fellBack` and the `intendedModel`. `dream` also takes `--path` (store), `--limit` (episodes per batch), `--timeout` (seconds per model attempt) and `--retries` (plugin retries of a transient failure on top of the Hermes `auxiliary.transient_retries`, default 0). See ADR-0010.
+
 ### `dream`
 
 Turns Dream Mode on. A boolean.

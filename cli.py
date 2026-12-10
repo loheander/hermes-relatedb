@@ -240,23 +240,51 @@ def _cmd_cypher(args: argparse.Namespace) -> int:
 def _cmd_dream(args: argparse.Namespace) -> int:
     from relatedb_memory import dream
 
+    ctx = getattr(args, "_ctx", None)
     if args.status:
-        print(json.dumps(dream.status()))
+        # Reads configuration and the store only; never calls the model (ADR-0010).
+        print(json.dumps(dream.status(ctx=ctx, db_path=args.path)))
         return 0
     from relatedb_memory.config import resolve_config
 
     if not resolve_config(dream.hermes_home()).dream:
         print("Dream Mode is off. Set memory.relatedb-memory.dream: true (or RELATEDB_DREAM=true) to enable it.", file=sys.stderr)
         return 1
-    ctx = getattr(args, "_ctx", None)
     if ctx is None or not hasattr(ctx, "llm"):
         print("The dream command needs the Hermes plugin context, which this invocation does not have.", file=sys.stderr)
         return 1
     if args.dry_run:
         print("Dry run: this calls the model once and can incur charges; nothing is applied and the checkpoint does not move.")
-    result = dream.run_dream(ctx, mode="manual", dry_run=args.dry_run, embedder=getattr(args, "_embedder", None))
-    print(json.dumps(result.summary()), file=sys.stdout if result.exit_code == 0 else sys.stderr)
+    result = dream.run_dream(
+        ctx, mode="manual", dry_run=args.dry_run, embedder=getattr(args, "_embedder", None), db_path=args.path,
+        limit=args.limit, timeout=args.timeout, retries=args.retries,
+    )
+    out = sys.stdout if result.exit_code == 0 else sys.stderr
+    for line in result.report:
+        print(line, file=out)
+    print(json.dumps(result.summary()), file=out)
     return result.exit_code
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {raw!r}")
+    return value
+
+
+def _non_negative_int(raw: str) -> int:
+    value = int(raw)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be zero or more, got {raw!r}")
+    return value
+
+
+def _positive_seconds(raw: str) -> float:
+    value = float(raw)
+    if not value > 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number of seconds, got {raw!r}")
+    return value
 
 
 def register_cli(parser: argparse.ArgumentParser) -> None:
@@ -301,7 +329,17 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
 def _register_dream(subparser: Any) -> None:
     p_dream = subparser.add_parser("dream", help="Run Dream Mode once, or inspect it")
     p_dream.add_argument("--dry-run", action="store_true", help="Call the model and record the run, but apply nothing")
-    p_dream.add_argument("--status", action="store_true", help="Print the last run, pending episodes and checkpoint; reads only")
+    p_dream.add_argument(
+        "--status", action="store_true",
+        help="Print the model route, the last run, pending episodes and checkpoint; reads only, calls no model",
+    )
+    p_dream.add_argument("--path", default=None, help="Store path override")
+    p_dream.add_argument("--limit", type=_positive_int, default=None, help="Episodes per batch (default: dream_batch_size)")
+    p_dream.add_argument("--timeout", type=_positive_seconds, default=None, help="Seconds per model attempt (default: the slot timeout)")
+    p_dream.add_argument(
+        "--retries", type=_non_negative_int, default=0,
+        help="Extra plugin retries of a transient model failure, on top of the Hermes retries (default: 0)",
+    )
     p_dream.set_defaults(_handler=_cmd_dream)
 
 

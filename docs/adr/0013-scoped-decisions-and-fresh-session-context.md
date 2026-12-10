@@ -11,7 +11,7 @@ Dream Mode consolidates what happened in past sessions. A fresh session should p
 
 The scenarios in `tests/e2e/features/dream_scoped_context.feature` (tagged `@pending_59`, strict xfail) define the observable behaviour. This ADR proposes the mechanism they bind to and lists what they cannot settle. Nothing here is implemented.
 
-## Decision (proposed)
+## Decision
 
 **Scope representation.** A scope is a short string such as `project-a`. Decisions are facts in the slot `dream/<scope>/<topic>`, so the existing bitemporal supersession (ADR-0001) gives "latest wins within a scope" and keeps the earlier decision readable through `relatedb_as_of`. Durable personal preferences have no scope and are never stored under `dream/`.
 

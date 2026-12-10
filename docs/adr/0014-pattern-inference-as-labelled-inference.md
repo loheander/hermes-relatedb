@@ -11,7 +11,7 @@ Across conversations, the same tendency can recur without the user ever stating 
 
 ADR-0011, ADR-0012 and ADR-0013 are Proposed and not yet agreed; this ADR refers to them by number and only assumes what the scenarios state: a typed observation is a fact whose source episode it cites. Nothing here is implemented. The scenarios in `tests/e2e/features/dream_pattern_inference.feature` (tagged `@pending_60`, strict xfail) define the observable behaviour.
 
-## Decision (proposed)
+## Decision
 
 **Node shape.** A pattern is a `:Fact` with `kind = 'pattern'` in the slot `pattern/<topic>`. Reusing `:Fact` keeps embeddings, the vector index and bitemporal supersession (ADR-0001), so history and audit come for free. A pattern never shares a slot with a statement or decision, and its `kind` is set at creation and never rewritten, so repetition cannot promote it.
 

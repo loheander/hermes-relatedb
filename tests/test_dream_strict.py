@@ -234,3 +234,26 @@ def test_verify_reports_an_attempt_on_another_model():
 def test_verify_skips_base_url_when_the_route_names_none():
     assert strict.verify(_route(), "dream-cloud", "dream-small",
                          [strict.Attempt("dream-cloud", "dream-small", "https://api.example/v1")]) is None
+
+
+# -- plugin registration ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("env", "expected"), [
+    ({}, []),
+    ({"RELATEDB_DREAM_FALLBACK": "allow", "RELATEDB_DREAM": "true"}, []),
+    ({"RELATEDB_DREAM_FALLBACK": "refuse"}, [strict.CLASSIFICATION_HOOK, strict.OBSERVER_HOOK]),
+])
+def test_dream_register_adds_strict_hooks_only_in_refuse_mode(tmp_path, monkeypatch, env, expected):
+    from relatedb_memory import dream
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for name in ("RELATEDB_DREAM", "RELATEDB_DREAM_FALLBACK"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    hooks = []
+    ctx = SimpleNamespace(register_hook=lambda name, cb: hooks.append(name),
+                          register_auxiliary_task=lambda *a, **k: None, register_idle_task=lambda *a, **k: None)
+    dream.register(ctx)
+    assert hooks == expected

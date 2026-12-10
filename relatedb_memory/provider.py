@@ -917,6 +917,33 @@ class RelateDBMemoryProvider(_Base):
                 "minimum": 0,
                 "maximum": 1,
             },
+            {
+                "key": "dream",
+                "description": "Dream Mode: consolidate captured episodes into reviewed facts when Hermes is idle (calls the model)",
+                "default": _config.DEFAULT_DREAM,
+                "type": "boolean",
+            },
+            {
+                "key": "dream_interval_hours",
+                "description": "Hours between scheduled Dream runs",
+                "default": _config.DEFAULT_DREAM_INTERVAL_HOURS,
+                "type": "number",
+                "minimum": 1,
+            },
+            {
+                "key": "dream_min_idle_hours",
+                "description": "Hours Hermes must be idle before a scheduled Dream run",
+                "default": _config.DEFAULT_DREAM_MIN_IDLE_HOURS,
+                "type": "number",
+                "minimum": 0,
+            },
+            {
+                "key": "dream_batch_size",
+                "description": "Most episodes one Dream run reads",
+                "default": _config.DEFAULT_DREAM_BATCH_SIZE,
+                "type": "integer",
+                "minimum": 1,
+            },
         ]
 
     def save_config(self, values: dict[str, Any], hermes_home: str) -> None:

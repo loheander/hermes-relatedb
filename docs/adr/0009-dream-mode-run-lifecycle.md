@@ -1,12 +1,12 @@
 # ADR-0009: Dream Mode run lifecycle, checkpoint and DreamRun record
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-22
 - Relates to: ADR-0001, ADR-0005, ADR-0008
 
 ## Context
 
-Dream Mode (#33) consolidates captured episodes into reviewed facts and profile proposals with an LLM. The requester's constraints: it is opt-in, it skips runs with no new material, its last run and pending work are easy to inspect, and a dry run leaves active memory, profile and the apply checkpoint unchanged. Hermes already provides `register_idle_task`, `register_auxiliary_task` and a plugin LLM (`ctx.llm.complete_structured`), so the plugin ships no scheduler and no LLM client. The e2e scenarios in `tests/e2e/features/dream_run_lifecycle.feature` (tagged `@pending_55`) express the behaviour; this ADR records the decisions behind them and the questions they cannot settle.
+Dream Mode (#33) consolidates captured episodes into reviewed facts and profile proposals with an LLM. The requester's constraints: it is opt-in, it skips runs with no new material, its last run and pending work are easy to inspect, and a dry run leaves active memory, profile and the apply checkpoint unchanged. Hermes already provides `register_idle_task`, `register_auxiliary_task` and a plugin LLM (`ctx.llm.complete_structured`), so the plugin ships no scheduler and no LLM client. The e2e scenarios in `tests/e2e/features/dream_run_lifecycle.feature` (formerly tagged `@pending_55`) express the behaviour; this ADR records the decisions behind them and the questions they cannot settle.
 
 ## Decision
 
@@ -56,7 +56,7 @@ Under `memory.relatedb-memory`, with matching `RELATEDB_*` variables: `dream` (b
 - Publication needs a store write that spans facts, checkpoint, and `DreamRun` atomically. If the store cannot offer that, the implementing story must say so and revisit this decision before building on it.
 - A second run against a busy store is refused rather than delayed, so a user may have to retry the manual command. The refusal is visible and loses nothing.
 - One LLM call per batch bounds cost per run; the backlog drains over several runs.
-- A second plugin entry point means two registration paths to keep consistent, and `fact` origins need a new value (for example `dream`) in `schema.FACT_ORIGINS` so recall can rank them (ADR-0007).
+- A second plugin entry point means two registration paths to keep consistent, and Dream-applied facts take the origin the normal fact write path derives from their first source episode (typically `turn`, so recall counts them as captured). A dedicated `dream` origin is deferred (open question 6), because `schema.FACT_ORIGINS` is fixed by the memory schema scenarios.
 
 ## Open questions
 

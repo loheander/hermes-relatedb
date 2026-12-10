@@ -74,6 +74,17 @@ def _close_provider(world):
 
 
 @pytest.fixture(autouse=True)
+def _capture_output(capsys):
+    """Capture command output from the first step on.
+
+    pytest-bdd resolves ``capsys`` when the first step that names it runs, so a scenario
+    that only reads the output in a later Then step (the busy store one) would otherwise
+    start capturing after the command had already printed.
+    """
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _release_scheduled_run(world):
     yield
     world.release.set()  # never leave a blocked scheduled run behind

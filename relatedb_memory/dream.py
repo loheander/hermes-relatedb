@@ -490,13 +490,13 @@ def _run(
 
 def status(home: str | None = None) -> dict[str, Any]:
     """Read-only view of the last run, pending work and the checkpoint."""
-    import relate
+    from .storage import connect_read_only
 
     empty = {"last_run": None, "pending_episodes": 0, "checkpoint": None, "profile_proposals": 0, "idle_seconds": None}
     config = _config.resolve_config(home or hermes_home())
     if not config.db_path.exists():
         return empty
-    conn = relate.connect(str(config.db_path), read_only=True)
+    conn = connect_read_only(config.db_path)
 
     def query(cypher: str, /, **params: Any) -> list[dict[str, Any]]:
         return list(conn.execute(cypher, params or None))

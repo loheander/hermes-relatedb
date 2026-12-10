@@ -113,11 +113,11 @@ def _cmd_init_diffable(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    import relate
+    from relatedb_memory.storage import connect_read_only
 
     store_path = _resolve_store_path(args.path)
     codec = _detect_codec(store_path)
-    conn = relate.connect(str(store_path), read_only=True)
+    conn = connect_read_only(store_path)
     try:
         nodes = list(conn.execute("MATCH (n) RETURN count(n) AS c"))[0]["c"]
         rels = list(conn.execute("MATCH ()-[r]->() RETURN count(r) AS c"))[0]["c"]
@@ -142,10 +142,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    import relate
+    from relatedb_memory.storage import connect_read_only
 
     store_path = _resolve_store_path(args.path)
-    conn = relate.connect(str(store_path), read_only=True)
+    conn = connect_read_only(store_path)
     try:
         violations = list(
             conn.execute(
@@ -165,7 +165,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 def _cmd_dedupe(args: argparse.Namespace) -> int:
     import dataclasses
 
-    import relate
+    from relatedb_memory.storage import connect_read_only
 
     from relatedb_memory import dedupe as dd
     from relatedb_memory.config import resolve_config
@@ -179,13 +179,13 @@ def _cmd_dedupe(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         # Read-only connection: a dry run cannot write.
-        conn = relate.connect(str(store_path), read_only=True)
+        conn = connect_read_only(store_path)
         try:
             changes = dd.plan_links(conn, threshold)
         finally:
             conn.close()
     else:
-        conn = relate.connect(str(store_path), read_only=True)
+        conn = connect_read_only(store_path)
         try:
             dim = get_vector_index_dim(conn)
         finally:
@@ -223,12 +223,12 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def _cmd_cypher(args: argparse.Namespace) -> int:
-    import relate
+    from relatedb_memory.storage import connect_read_only
     from relatedb_memory.provider import _validate_read_only_cypher
 
     store_path = _resolve_store_path(args.path)
     _validate_read_only_cypher(args.query)
-    conn = relate.connect(str(store_path), read_only=True)
+    conn = connect_read_only(store_path)
     try:
         rows = list(conn.execute(args.query))
     finally:

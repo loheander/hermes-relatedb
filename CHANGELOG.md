@@ -18,7 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `docs/context-graph/` is now a gitignored build artifact (ADR-0015, amends ADR-0004). Build it with `make index-specs`; `tools/index_specs.py --query` rebuilds it before reading. CI builds the store instead of checking a committed copy, and the `relate-json` diff driver is removed.
-- The development lockfile now pins `relate-db` 1.6.0 (was 1.0.1), and the demo store in `examples/demo-memory/` is rebuilt with it. relate-db 1.6 names its lock markers `.relate.*` instead of `.cypherlite.*` and refuses to open a store with the old markers read-only, so `cli.py status` and `query` fail on such a store until it has been opened writable once (the memory provider does this at startup). The supported range in `plugin.yaml` is unchanged.
+- The development lockfile now pins `relate-db` 1.6.0 (was 1.0.1), and the demo store in `examples/demo-memory/` is rebuilt with it. relate-db 1.6 names its lock markers `.relate.*` instead of `.cypherlite.*` and refuses to open a store with the old markers read-only. The supported range in `plugin.yaml` is unchanged.
+
+### Fixed
+
+- Stores written by relate-db before 1.6 migrate automatically. The provider already adopted the new lock markers when it opened the store at startup; the read-only paths (`status`, `verify`, `dedupe`, `cypher`, `dream --status` and `tools/migrate_embeddings.py --dry-run`) now do the same before reading, through `relatedb_memory.storage.connect_read_only`. If an older plugin version still holds the store open, they stop with a message to restart Hermes and leave the store untouched.
 
 ## [1.3.0] - 2026-11-20
 

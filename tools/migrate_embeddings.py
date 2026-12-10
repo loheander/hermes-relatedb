@@ -21,6 +21,7 @@ import relate
 from relatedb_memory.config import DEFAULT_EMBEDDING_MODEL
 from relatedb_memory.embedder import DEFAULT_EMBEDDING_DIM, Embedder, get_embedder
 from relatedb_memory.schema import ensure_schema, get_vector_index_dim
+from relatedb_memory.storage import connect_read_only
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,7 @@ def migrate_store(
 
     if dry_run:
         target_dim = embedder.dim if embedder is not None else DEFAULT_EMBEDDING_DIM
-        conn = relate.connect(str(path), read_only=True)
+        conn = connect_read_only(path)
         try:
             current_dim = get_vector_index_dim(conn)
             rows = list(conn.execute("MATCH (f:Fact) RETURN count(f) AS c"))

@@ -73,7 +73,12 @@ RUN_PROPERTIES = "MATCH (r:DreamRun) RETURN properties(r) AS p ORDER BY r.starte
 
 
 @pytest.fixture
-def world(tmp_path, fake_ctx):
+def world(tmp_path, monkeypatch, fake_ctx):
+    # A profile of its own with Dream Mode on, so the scenarios never read the real ~/.hermes.
+    home = tmp_path / "hermes_home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("RELATEDB_DREAM", "true")
     state = SimpleNamespace(
         ctx=fake_ctx,
         store_dir=tmp_path / "memory",

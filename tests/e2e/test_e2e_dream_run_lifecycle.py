@@ -55,6 +55,8 @@ def world(tmp_path, monkeypatch, fake_ctx):
     home = tmp_path / "hermes_home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # ADR-0010: Dream Mode refuses an unchosen model slot, so the lifecycle scenarios choose one.
+    fake_ctx.host_config["auxiliary"]["relatedb_consolidation"] = {"provider": "dream-cloud", "model": "dream-small"}
     return SimpleNamespace(
         home=home, ctx=fake_ctx, embedder=FakeEmbedder(dim=DIM), episodes=[], exit_code=None,
         status=None, checkpoint_before=None, runs_seen=0, provider=None,

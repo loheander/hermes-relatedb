@@ -117,7 +117,7 @@ uv run python cli.py status --path examples/demo-memory   # node, relationship a
 ## Use of AI
 
 - **Writing the code.** The plugin was built with an AI coding agent (Claude Code) working through GitHub issues and pull requests. Most commits are co-authored by Claude, as their commit trailers show. Design decisions were written as ADRs in `docs/adr/`, and behaviour was pinned by failing end-to-end scenarios (`tests/e2e/features/`) before implementation.
-- **At runtime.** Recall, writes, supersession, deduplication and automatic capture of turns use no language model. The only model the plugin runs is the local embedding model. The opt-in Dream Mode (`dream: false` by default) consolidates episodes into facts with the model Hermes is already configured with, records each run as a `(:DreamRun)` node, and validates every proposal against a closed schema before writing it (ADR-0009, ADR-0010).
+- **At runtime.** Recall, writes, supersession, deduplication and automatic capture of turns use no language model. The only model the plugin runs is the local embedding model. The opt-in Dream Mode (`dream: false` by default) consolidates episodes into facts with a model you choose for its own Hermes auxiliary slot (`auxiliary.relatedb_consolidation`), refuses to run while that slot is unset, records each run as a `(:DreamRun)` node, and validates every proposal against a closed schema before writing it (ADR-0009, ADR-0010).
 
 ## Privacy and trade-offs
 

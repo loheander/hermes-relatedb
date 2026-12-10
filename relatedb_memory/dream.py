@@ -13,6 +13,14 @@ store transaction.
 Each run opens its own store handle. The store admits one writer, so a second run
 against a store that another run holds is refused at once ("store is busy") and
 writes nothing.
+
+Model routing (ADR-0010): every call goes through the auxiliary task
+``relatedb_consolidation``. Before any call the run reads that route without
+sending anything (``relatedb_memory.route``) and refuses, recording a ``refused``
+run, when no provider or model is chosen. A configured fallback does not stop a
+run; it is shown in the run report and ``--status``, and a run that Hermes answered
+through a fallback records the answering provider and model, ``fellBack`` and the
+``intendedModel``.
 """
 
 from __future__ import annotations
@@ -20,20 +28,22 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import config as _config
 from .embedder import Embedder, format_vector, get_embedder
+from .route import HOW_TO_SET, RouteUnavailable, SlotRoute, resolve_route
 from .store import RelateStore
 
 _LOG = logging.getLogger(__name__)
 
-TASK_KEY = "relatedb_consolidation"
+TASK_KEY = "relatedb_consolidation"  # the same key as ``route.TASK_KEY``
 IDLE_TASK_NAME = "relatedb-dream"
 SCHEMA_NAME = "relatedb_dream_proposals"
 PROPOSAL_KINDS = ("fact", "profile")
@@ -93,9 +103,14 @@ class DreamResult:
     applied: int = 0
     rejected: int = 0
     failures: list[str] = field(default_factory=list)
+    provider: str | None = None  # the provider that answered, else the intended one
+    model: str | None = None
+    fell_back: bool = False
+    intended_model: str | None = None
+    report: list[str] = field(default_factory=list)  # route and fallback lines for the user
 
     def summary(self) -> dict[str, Any]:
-        return {
+        summary = {
             "outcome": self.outcome,
             "run_id": self.run_id,
             "dry_run": self.dry_run,
@@ -105,7 +120,12 @@ class DreamResult:
             "rejected": self.rejected,
             "failures": self.failures,
             "message": self.message,
+            "provider": self.provider,
+            "model": self.model,
         }
+        if self.fell_back:
+            summary.update(fell_back=True, intended_model=self.intended_model)
+        return summary
 
 
 # -- small helpers -------------------------------------------------------------
@@ -251,6 +271,7 @@ def _run_props(
     applied: Sequence[Any],
     rejected: Sequence[Any],
     failures: Sequence[str],
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     props: dict[str, Any] = {
         "id": run_id,
@@ -269,6 +290,9 @@ def _run_props(
         props["checkpointBefore"] = before
     if after is not None:
         props["checkpointAfter"] = after
+    for key, value in (extra or {}).items():
+        if value is not None:
+            props[key] = value
     return props
 
 
@@ -386,6 +410,41 @@ def open_store(config: _config.RelateDBConfig, embedding_dim: int) -> RelateStor
         raise
 
 
+def _store_dim(db_path: Path) -> int | None:
+    """The embedding dimension of an existing store, read without loading an embedding model."""
+    if not db_path.exists():
+        return None
+    from .schema import get_vector_index_dim
+    from .storage import connect_read_only
+
+    try:
+        conn = connect_read_only(db_path)
+    except Exception:
+        return None  # busy or unreadable: the writable open reports it
+    try:
+        return get_vector_index_dim(conn)
+    finally:
+        conn.close()
+
+
+def _profile_config(home: str | None, db_path: str | os.PathLike[str] | None) -> _config.RelateDBConfig:
+    config = _config.resolve_config(home or hermes_home())
+    if db_path is not None:
+        config = replace(config, db_path=Path(db_path).expanduser().resolve())
+    return config
+
+
+def is_transient(exc: BaseException) -> bool:
+    """A timeout, connection error or 5xx: worth another attempt on the same model."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status >= 500
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "connection" in name
+
+
 def run_dream(
     ctx: Any,
     *,
@@ -393,35 +452,82 @@ def run_dream(
     dry_run: bool = False,
     embedder: Embedder | None = None,
     home: str | None = None,
+    db_path: str | os.PathLike[str] | None = None,
+    limit: int | None = None,
+    timeout: float | None = None,
+    retries: int = 0,
 ) -> DreamResult:
-    """Run the lifecycle once against the profile's store; never raises for an expected failure."""
-    config = _config.resolve_config(home or hermes_home())
-    embedder = embedder or get_embedder(config.embedding_model)
+    """Run the lifecycle once against the profile's store; never raises for an expected failure.
+
+    ``db_path`` overrides the profile's store, ``limit`` its ``dream_batch_size``.
+    ``timeout`` (seconds) is passed to Hermes, which applies it per attempt; ``retries``
+    adds plugin retries of a transient failure on top of the Hermes ones (ADR-0010).
+    """
+    config = _profile_config(home, db_path)
+    if limit is not None:
+        config = replace(config, dream_batch_size=int(limit))
     _register_auxiliary_task(ctx)  # a manual run may start from a context that never ran register()
     try:
-        store = open_store(config, embedder.dim)
+        route: SlotRoute | None = resolve_route(ctx, TASK_KEY)
+        route_error = None
+    except RouteUnavailable as exc:
+        route, route_error = None, f"cannot resolve the route of auxiliary task {TASK_KEY!r}: {exc}"
+    dim = embedder.dim if embedder is not None else (_store_dim(config.db_path) or get_embedder(config.embedding_model).dim)
+    try:
+        store = open_store(config, dim)
     except StoreBusyError as exc:
         return DreamResult("refused", 1, str(exc), dry_run=dry_run, failures=[str(exc)])
     try:
-        return _run(store, ctx, config, embedder, mode=mode, dry_run=dry_run)
+        return _run(
+            store, ctx, config, embedder, route=route, route_error=route_error, mode=mode, dry_run=dry_run,
+            timeout=timeout, retries=max(0, int(retries)),
+        )
     finally:
         store.close()
+
+
+def _call_model(ctx: Any, batch: Sequence[Mapping[str, Any]], *, timeout: float | None, retries: int) -> Any:
+    """One logical model call through the consolidation slot, with ``retries`` extra attempts on transient errors."""
+    kwargs: dict[str, Any] = dict(
+        instructions=INSTRUCTIONS,
+        input=[{"id": row["id"], "text": row["text"]} for row in batch],
+        json_schema=PROPOSAL_SCHEMA,
+        schema_name=SCHEMA_NAME,
+        purpose="relatedb dream consolidation",
+        task=TASK_KEY,
+    )
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    for attempt in range(retries + 1):
+        try:
+            return ctx.llm.complete_structured(**kwargs)
+        except Exception as exc:
+            if attempt >= retries or not is_transient(exc):
+                raise
+            _LOG.info("relatedb dream: transient model failure, retrying (%d/%d): %s", attempt + 1, retries, exc)
+    raise AssertionError("unreachable")
 
 
 def _run(
     store: RelateStore,
     ctx: Any,
     config: _config.RelateDBConfig,
-    embedder: Embedder,
+    embedder: Embedder | None,
     *,
+    route: SlotRoute | None,
+    route_error: str | None,
     mode: str,
     dry_run: bool,
+    timeout: float | None = None,
+    retries: int = 0,
 ) -> DreamResult:
     started = _now()
     run_id = f"dr-{uuid.uuid4().hex[:12]}"
     before = _read_checkpoint(store.run)
-    batch = _select_batch(store.run, before, config.dream_batch_size)
-    batch_ids = [row["id"] for row in batch]
+    intended = {"slot": TASK_KEY}
+    if route is not None:
+        intended.update(provider=route.provider, model=route.model)
+    report = route.report_lines() if route is not None else []
 
     def props_for(outcome: str, **kwargs: Any) -> dict[str, Any]:
         return _run_props(
@@ -429,25 +535,47 @@ def _run(
             episodes=kwargs.pop("episodes", batch_ids), proposals=kwargs.pop("proposals", []),
             applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", []),
             failures=kwargs.pop("failures", []), after=kwargs.pop("after", None),
+            extra={**intended, **kwargs.pop("extra", {})},
         )
 
+    refusal = route_error or (route.refusal() if route is not None else None)
+    if refusal is not None:
+        batch_ids: list[str] = []
+        message = f"Dream Mode refused: {refusal}. {HOW_TO_SET}"
+        _record_run(store, props_for("refused", failures=[message], extra={"error": message}))
+        return DreamResult(
+            "refused", 1, message, run_id, dry_run, failures=[message],
+            provider=intended.get("provider"), model=intended.get("model"),
+        )
+    assert route is not None
+
+    batch = _select_batch(store.run, before, config.dream_batch_size)
+    batch_ids = [row["id"] for row in batch]
     if not batch:
         _record_run(store, props_for("skipped"))
-        return DreamResult("skipped", 0, "No new episodes to process.", run_id, dry_run)
+        return DreamResult(
+            "skipped", 0, "No new episodes to process.", run_id, dry_run,
+            provider=route.provider, model=route.model, report=report,
+        )
 
     every: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    answered: dict[str, Any] = {}
     try:
-        result = ctx.llm.complete_structured(
-            instructions=INSTRUCTIONS,
-            input=[{"id": row["id"], "text": row["text"]} for row in batch],
-            json_schema=PROPOSAL_SCHEMA,
-            schema_name=SCHEMA_NAME,
-            purpose="relatedb dream consolidation",
-            task=TASK_KEY,
-        )
+        result = _call_model(ctx, batch, timeout=timeout, retries=retries)
+        provider = _text_or(getattr(result, "provider", None), route.provider)
+        model = _text_or(getattr(result, "model", None), route.model)
+        answered = {"provider": provider, "model": model}
+        if not same_route(route.provider, route.model, provider, model, route.fallback_chain):
+            answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
+            report.append(
+                f"Warning: the chosen model {route.model} ({route.provider}) failed and Hermes used the fallback "
+                f"model {model} from provider {provider}, which received the excerpts."
+            )
         every, valid, rejected = validate_proposals(getattr(result, "parsed", None), batch_ids)
         now = _now()
+        if any(p["kind"] == "fact" for p in valid) and embedder is None:
+            embedder = get_embedder(config.embedding_model)
         facts = [
             {
                 **p,
@@ -455,11 +583,11 @@ def _run(
                 "vec": format_vector(embedder.embed_one(p["text"]), expected_dim=embedder.dim),
             }
             for p in valid
-            if p["kind"] == "fact"
+            if p["kind"] == "fact" and embedder is not None
         ]
         profiles = [{**p, "id": f"pp-{uuid.uuid4().hex[:12]}"} for p in valid if p["kind"] == "profile"]
         after = None if dry_run else encode_checkpoint(batch[-1]["at"], batch[-1]["id"])
-        props = props_for("completed", proposals=every, rejected=rejected, after=after)
+        props = props_for("completed", proposals=every, rejected=rejected, after=after, extra=answered)
         if dry_run:
             facts, profiles = [], []
         applied = _publish(store, props=props, batch_ids=batch_ids, facts=facts, profiles=profiles, now=now)
@@ -467,10 +595,17 @@ def _run(
         message = f"{type(exc).__name__}: {exc}"
         _LOG.warning("relatedb dream run %s failed: %s", run_id, message)
         try:
-            _record_run(store, props_for("failed", proposals=every, rejected=rejected, failures=[message]))
+            _record_run(
+                store,
+                props_for("failed", proposals=every, rejected=rejected, failures=[message], extra={**answered, "error": message}),
+            )
         except Exception:
             _LOG.warning("relatedb dream run %s: could not record the failure", run_id, exc_info=True)
-        return DreamResult("failed", 1, message, run_id, dry_run, len(batch_ids), len(every), 0, len(rejected), [message])
+        return DreamResult(
+            "failed", 1, message, run_id, dry_run, len(batch_ids), len(every), 0, len(rejected), [message],
+            provider=answered.get("provider", route.provider), model=answered.get("model", route.model),
+            fell_back=bool(answered.get("fellBack")), intended_model=route.model, report=report,
+        )
 
     if config.dedupe and not dry_run:
         created = [a["fact_id"] for a in applied if a["result"] == "created"]
@@ -480,20 +615,78 @@ def _run(
             except Exception:
                 _LOG.warning("relatedb dream: dedupe of new facts failed", exc_info=True)
     done = "Dry run: nothing applied." if dry_run else f"Processed {len(batch_ids)} episodes."
+    fell_back = bool(answered.get("fellBack"))
+    if fell_back:
+        done += f" Hermes fell back from {route.model} to {answered['model']}."
     return DreamResult(
-        "completed", 0, done, run_id, dry_run, len(batch_ids), len(every), len(applied), len(rejected), []
+        "completed", 0, done, run_id, dry_run, len(batch_ids), len(every), len(applied), len(rejected), [],
+        provider=answered["provider"], model=answered["model"], fell_back=fell_back,
+        intended_model=route.model, report=report,
     )
+
+
+def _bare_model(model: str) -> str:
+    return model.strip().lower().rsplit("/", 1)[-1]
+
+
+#: A provider's canonical id may add a release date or a tag to the requested model, nothing else.
+_CANONICAL_SUFFIX = re.compile(r"^(?:[-@](?:\d{4}-\d{2}-\d{2}|\d{8})|:[a-z0-9._-]+)$")
+
+
+def same_route(
+    intended_provider: str, intended_model: str, provider: str, model: str,
+    fallback_chain: Sequence[tuple[str, str]] = (),
+) -> bool:
+    """Whether the answer came from the chosen route rather than a Hermes fallback.
+
+    Hermes reports the provider of the route it used, but the model as the provider's
+    canonical id, which may add a vendor prefix, a release date or a tag
+    (``gpt-4o-mini`` answers as ``gpt-4o-mini-2024-07-18``). Such a variant of the
+    intended model on the intended provider is not a fallback, unless it is exactly a
+    configured fallback entry. Any other name, such as ``gpt-4o-mini`` for ``gpt-4o``,
+    is a fallback.
+    """
+    provider_key = provider.strip().lower()
+    if provider_key != intended_provider.strip().lower():
+        return False
+    want, got = _bare_model(intended_model), _bare_model(model)
+    if got == want:
+        return True
+    if any(p.strip().lower() == provider_key and _bare_model(m) == got for p, m in fallback_chain):
+        return False
+    return got.startswith(want) and bool(_CANONICAL_SUFFIX.match(got[len(want):]))
+
+
+def _text_or(value: Any, default: str) -> str:
+    text = "" if value is None else str(value).strip()
+    return text or default
 
 
 # -- inspection ----------------------------------------------------------------
 
 
-def status(home: str | None = None) -> dict[str, Any]:
-    """Read-only view of the last run, pending work and the checkpoint."""
+def describe_route(ctx: Any = None) -> dict[str, Any]:
+    """The Dream Mode route as ``--status`` shows it; reads configuration only, sends nothing."""
+    try:
+        return resolve_route(ctx, TASK_KEY).describe()
+    except RouteUnavailable as exc:
+        return {
+            "slot": TASK_KEY,
+            "chosen": False,
+            "message": f"Cannot resolve the route of auxiliary task {TASK_KEY}: {exc}. Dream Mode refuses to run. {HOW_TO_SET}",
+        }
+
+
+def status(home: str | None = None, *, ctx: Any = None, db_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Read-only view of the route, the last run, pending work and the checkpoint."""
     from .storage import connect_read_only
 
-    empty = {"last_run": None, "pending_episodes": 0, "checkpoint": None, "profile_proposals": 0, "idle_seconds": None}
-    config = _config.resolve_config(home or hermes_home())
+    route = describe_route(ctx)
+    empty = {
+        "route": route, "last_run": None, "pending_episodes": 0, "checkpoint": None, "profile_proposals": 0,
+        "idle_seconds": None,
+    }
+    config = _profile_config(home, db_path)
     if not config.db_path.exists():
         return empty
     conn = connect_read_only(config.db_path)
@@ -506,7 +699,9 @@ def status(home: str | None = None) -> dict[str, Any]:
         last = query(
             "MATCH (r:DreamRun) RETURN r.outcome AS outcome, r.dryRun AS dry_run, r.mode AS mode, "
             "r.startedAt AS started_at, r.finishedAt AS finished_at, r.episodes AS episodes, "
-            "r.proposals AS proposals, r.applied AS applied, r.rejected AS rejected, r.failures AS failures "
+            "r.proposals AS proposals, r.applied AS applied, r.rejected AS rejected, r.failures AS failures, "
+            "r.provider AS provider, r.model AS model, r.error AS error, r.fellBack AS fell_back, "
+            "r.intendedModel AS intended_model "
             "ORDER BY r.startedAt DESC LIMIT 1"
         )
         newest = query("MATCH (ep:Episode) RETURN max(ep.at) AS at")
@@ -525,11 +720,18 @@ def status(home: str | None = None) -> dict[str, Any]:
             "started_at": row["started_at"],
             "finished_at": row["finished_at"],
             **{key: len(_decode_list(row[key])) for key in ("episodes", "proposals", "applied", "rejected", "failures")},
+            "provider": row.get("provider"),
+            "model": row.get("model"),
         }
+        if row.get("error"):
+            last_run["error"] = row["error"]
+        if row.get("fell_back"):
+            last_run.update(fell_back=True, intended_model=row.get("intended_model"))
     idle = None
     if newest and newest[0]["at"]:
         idle = max(0.0, (datetime.now(timezone.utc) - _parse_time(newest[0]["at"])).total_seconds())
     return {
+        "route": route,
         "last_run": last_run,
         "pending_episodes": pending,
         "checkpoint": checkpoint,

@@ -1,49 +1,125 @@
 # hermes-relatedb
 
-A long-term memory provider for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that remembers how facts change over time. Memory is stored as a local graph in [RelateDB](https://pypi.org/project/relate-db/) and searched with embeddings computed on your own CPU.
+Long-term memory for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that remembers how facts change: a bi-temporal graph in [Relate](https://relatedb.ai/) where nothing is overwritten and every fact links to what it replaced and where it was learned.
 
 ```sh
 hermes plugins install loheander/hermes-relatedb
 ```
 
----
+> Submitted to the [Relate by Neo4j Hackathon](https://relate.devpost.com/). The first five sections follow the hackathon README template; the rest is the plugin's full documentation. Demo video: _link to be added_.
 
-## Why use it
+## Use case
 
-### Agent memory goes stale, and most backends forget that it did
-
-An assistant that works with you for months keeps learning things that later stop being true. A project changes owner, you switch editors, a deadline moves, or the agent's first guess turns out to be wrong. Most memory backends store notes or key-value pairs and overwrite them in place. After the update the agent knows the new value but has lost the old one, when it changed, and where either came from.
-
-That loss matters in practice:
+An assistant that works with you for months keeps learning things that later stop being true. A project changes owner, you switch editors, a deadline moves, or the agent's first guess turns out to be wrong. Most agent memory backends store notes or key-value pairs and overwrite them in place. After the update the agent knows the new value but has lost the old one, when it changed, and where either came from. In practice:
 
 - **"What did we decide last month?"** cannot be answered once the decision has been overwritten.
 - **Contradictions pile up.** Without a notion of "this replaces that", stale notes and new notes are both recalled and the agent has to guess which one wins.
 - **You cannot audit the agent.** When it states something wrong, you want to know which conversation it learned it from.
 
-### What this plugin does differently
+This plugin replaces Hermes's memory backend with a graph in which these questions are queries. It is for anyone who runs a long-lived Hermes agent and wants its memory to stay correct, explainable and private.
 
-Every memory is a **fact** with a named **slot** (for example `project/owner` or `prefs/editor`), the **entities** it is about, and the **episode** (conversation turn or memory write) it came from. A new fact for a slot does not overwrite the old one. The old fact is closed and linked to its replacement. Each fact carries two timelines: when it was true in the world, and when the agent believed it.
+**The relationships that matter:**
 
-This gives the agent, and you, four things that flat memory cannot provide:
+- **Replacement.** A new fact for a slot (for example `project/atlas/owner`) does not overwrite the old one. The old fact is closed and the new one `SUPERSEDES` it, so only one fact per slot is current and the whole history stays queryable.
+- **Provenance.** Every fact comes `FROM` an episode (a conversation turn, a tool call or a built-in memory write), so the agent can say where it learned something.
+- **Aboutness.** Facts are `ABOUT` entities (people, projects, the user), and episodes `MENTION` them, so memory can be followed from a person to everything known about them.
+- **Time.** Each fact carries two timelines: when it was true in the world (`validFrom`/`validTo`) and when the agent believed it (`recordedAt`/`closedAt`). The agent can answer both "who owned Atlas on 1 April?" and "what did we think on 1 April?".
+
+The agent gets tools that use these relationships directly:
 
 | Question | Tool |
 | --- | --- |
-| What is true now? | `relatedb_recall` (semantic search over current facts only) |
-| What did we believe on 1 March? | `relatedb_as_of` |
+| What is true now? | `relatedb_recall` (semantic search over current facts, with what each hit replaced and where it came from) |
+| What was true, and what did we believe, on 1 March? | `relatedb_as_of` |
 | Where did this come from, and what did it replace? | `relatedb_provenance` |
 | Anything else about the memory graph | `relatedb_cypher` (read-only Cypher) |
 
-Corrections become cheap and safe. The agent can update its beliefs freely because nothing is destroyed. Slot names stop contradictions from piling up because only one fact per slot is open at a time.
+## How it uses Relate
 
-### Why RelateDB
+- **Mode:** directory. The default store is a Parquet directory at `memory/` under the Hermes profile. The demo store in this repo is a JSON directory. A single `.rl` file is supported as an option (`snapshot_format: rl`).
+- **Why this mode:**
+  - Memory must survive restarts and be inspectable, so in-memory is ruled out; the plugin uses `:memory:` only in tests.
+  - An agent writes small amounts after every turn. A directory store appends each commit to a write-ahead log and compacts into Parquet parts, so frequent small writes stay cheap and a crash loses at most the unflushed tail.
+  - The same directory layout has a JSON codec. With `hermes relatedb-memory init-diffable`, the memory becomes a plain-text `graph.json` whose `git diff` shows what the agent learned, reviewed like code (ADR-0004). The demo store uses it so judges can read it without any tools.
+  - A single file is kept for moving or backing up memory as one artifact.
+- **What the graph models:**
 
-A graph is the natural shape for memory: people, projects, notes and decisions connected by facts. RelateDB fits agent memory well because:
+  ```text
+  (:Episode)-[:MENTIONS]->(:Entity)    a conversation turn or memory write, and who it mentions
+  (:Fact)-[:FROM]->(:Episode)          where the fact was learned
+  (:Fact)-[:ABOUT]->(:Entity)          what the fact is about
+  (:Fact)-[:SUPERSEDES]->(:Fact)       the newer fact for a slot replaces the older one
+  ```
 
-- **It is embedded.** There is no database server to run, secure or keep alive. The store is a directory (or a single file) under your Hermes profile, and the plugin loads it in-process.
-- **Graph and vector search share one engine.** Semantic recall (`SEARCH` over embeddings) and structural queries (`MATCH` over entities and history) run against the same store. There is no second vector database to keep in sync.
-- **You can query it with standard openCypher.** The memory is not a black box. You, the agent and other tools can read it with a well-known query language.
-- **It speaks MCP.** `relate serve --mcp stdio --read-only=live` exposes the live memory to any MCP client (Claude Code, an IDE, another agent) without writing any code.
-- **It can be version-controlled.** The optional JSON store format produces readable `git diff`s, so you can review what the agent learned the same way you review code.
+  Each `Fact` has a `slot`, its text, an `origin` (remembered, mirrored from built-in memory, or captured from a turn), a 384-dimensional embedding in the `fact_embedding` vector index, and the two timelines above.
+
+How Relate is used, concretely:
+
+1. **Embedded in the agent process.** The plugin opens the store with `relate.connect(path)` on one writer thread inside Hermes (ADR-0002, ADR-0005). There is no database server to install, secure or keep alive, which matters for a plugin that users install with one command.
+2. **Graph and vector search in one query.** Recall is a vector `SEARCH` over `fact_embedding`, filtered to current facts and expanded with `MATCH` to each hit's source episode, the facts it superseded, and its near-duplicate cluster (`relatedb_memory/store.py`). Without a second vector database, the history and the vectors cannot drift apart.
+3. **One writer, and transactions where they matter.** Every write goes through one queue on the writer thread, so a supersession (close the old fact, write the new one, link them) never interleaves with another write. Dream Mode's apply step publishes its facts, checkpoint and run record in one Relate transaction, all or nothing (ADR-0009).
+4. **Open to other tools.** Because memory is an openCypher graph, the agent can query it (`relatedb_cypher`), you can query it (`hermes relatedb-memory cypher` or the `relate` CLI), and any MCP client can read the live store with `relate serve --mcp stdio --read-only=live` while Hermes keeps writing.
+
+The project also uses Relate for its own engineering: `make index-specs` indexes the ADRs and code into a Relate context graph that coding agents query for the decisions in force (ADR-0015).
+
+## Setup and run
+
+**Prerequisites:** [`uv`](https://docs.astral.sh/uv/), Python 3.12 or newer, and `make`. `jq` is optional. You do not need Hermes to try it. The first run downloads the embedding model (`BAAI/bge-small-en-v1.5`, about 70 MB) from Hugging Face; nothing else leaves your machine.
+
+```sh
+git clone https://github.com/loheander/hermes-relatedb.git
+cd hermes-relatedb
+make sync                                    # install dependencies (relate-db, fastembed, pyyaml)
+uv run python examples/build_demo_store.py   # rebuild the demo store through the agent tools
+make test                                    # unit and end-to-end tests
+```
+
+**First result.** `build_demo_store.py` drives the same `relatedb_remember` and `relatedb_forget` tools that Hermes calls, with the real embedding model, on a short story: the user switches editors, Project Atlas changes owner from Priya to Marcus and misses its deadline, and a trip is forgotten after it happens. It then prints:
+
+- a semantic recall for "who runs project atlas", which returns the Marcus fact together with the Priya fact it replaced and the episode it came from;
+- an as-of query showing that Priya owned the project on 1 April 2026, with the full timeline for the slot.
+
+**Explore the graph** with the `relate` CLI, read-only:
+
+```sh
+# What replaced what
+uv run relate -d examples/demo-memory --read-only \
+  "MATCH (new:Fact)-[:SUPERSEDES]->(old:Fact) RETURN new.slot, old.text AS was, new.text AS now"
+
+# What is true now
+uv run relate -d examples/demo-memory --read-only \
+  "MATCH (f:Fact) WHERE f.closedAt IS NULL RETURN f.slot, f.text, f.validFrom"
+
+# Where a fact came from
+uv run relate -d examples/demo-memory --read-only \
+  "MATCH (f:Fact {slot: 'project/atlas/owner'})-[:FROM]->(e:Episode) RETURN f.text, e.kind, e.at"
+
+# Everything about Marcus
+uv run relate -d examples/demo-memory --read-only \
+  "MATCH (f:Fact)-[:ABOUT]->(:Entity {key: 'marcus'}) RETURN f.slot, f.text, f.closedAt IS NULL AS current"
+```
+
+Or with the plugin's own command, which prints JSON:
+
+```sh
+uv run python cli.py status --path examples/demo-memory   # node, relationship and fact counts
+```
+
+**Use it in Hermes** (0.23.1 or newer): `hermes plugins install loheander/hermes-relatedb`, answer **y** to use it as the memory provider, and start a new session. See [Install](#install) for details.
+
+## Where the data lives
+
+- **In this repo:** [`examples/demo-memory/`](examples/demo-memory/), a persistent Relate directory store (JSON codec). The graph is in [`graph.json`](examples/demo-memory/graph.json); `manifest.json`, `wal/` and the `.cypherlite` files are Relate's own metadata. Rebuild it with `uv run python examples/build_demo_store.py`.
+- **In a Hermes install:** `<hermes_home>/memory/` (Parquet directory) for each profile, or wherever `db_path` points. `hermes relatedb-memory status` prints the path.
+
+---
+
+## Use of AI
+
+- **Writing the code.** The plugin was built with an AI coding agent (Claude Code) working through GitHub issues and pull requests. Most commits are co-authored by Claude, as their commit trailers show. Design decisions were written as ADRs in `docs/adr/`, and behaviour was pinned by failing end-to-end scenarios (`tests/e2e/features/`) before implementation.
+- **At runtime.** Recall, writes, supersession, deduplication and automatic capture of turns use no language model. The only model the plugin runs is the local embedding model. The opt-in Dream Mode (`dream: false` by default) consolidates episodes into facts with the model Hermes is already configured with, records each run as a `(:DreamRun)` node, and validates every proposal against a closed schema before writing it (ADR-0009, ADR-0010).
+
+## Privacy and trade-offs
 
 ### Private by default
 

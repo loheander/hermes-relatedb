@@ -6,7 +6,7 @@ auxiliary task resolves to. This adapter reads it, in order, from:
 1. ``ctx.resolve_task(key)``, when the plugin context offers it;
 2. the private Hermes helpers ``agent.auxiliary_client._get_auxiliary_task_config``
    and ``_resolve_task_provider_model`` (checked against Hermes v0.23.6, commit
-   a6d60eda);
+   a6d60eda, and v1.0.0, commit 2e0157dd);
 3. the raw ``auxiliary.<key>`` block of ``<HERMES_HOME>/config.yaml``.
 
 None of these sends anything. When every source fails, :func:`resolve_route`
@@ -23,13 +23,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
 _LOG = logging.getLogger(__name__)
 
 TASK_KEY = "relatedb_consolidation"
-CHECKED_AGAINST = "Hermes v0.23.6 (a6d60eda)"
+CHECKED_AGAINST = "Hermes v0.23.6 (a6d60eda) and v1.0.0 (2e0157dd)"
 #: Providers that Hermes silently answers with the chat model when they have no endpoint or credential.
 NEEDS_ENDPOINT = ("custom", "openrouter")
 
@@ -105,6 +106,18 @@ def _is_auto(value: Any) -> bool:
 
 def _text(value: Any) -> str:
     return "" if value is None else str(value).strip()
+
+
+def normalise_base_url(value: Any) -> str:
+    """A base URL in a form two spellings of the same endpoint share: scheme and host
+    lower-cased, no trailing slash, no fragment. Empty for an empty value."""
+    text = _text(value)
+    if not text:
+        return ""
+    parts = urlsplit(text)
+    if parts.scheme and parts.netloc:
+        return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
+    return text.rstrip("/")
 
 
 def _chain(value: Any) -> tuple[tuple[str, str], ...]:

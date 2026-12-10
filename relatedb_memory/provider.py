@@ -944,6 +944,15 @@ class RelateDBMemoryProvider(_Base):
                 "type": "integer",
                 "minimum": 1,
             },
+            {
+                "key": "dream_fallback",
+                "description": (
+                    "What Dream Mode does when its model fails: allow (Hermes may fall back to another model, "
+                    "which then receives the excerpts) or refuse (strict route mode: fail the run instead)"
+                ),
+                "default": _config.DEFAULT_DREAM_FALLBACK,
+                "choices": list(_config.DREAM_FALLBACK_MODES),
+            },
         ]
 
     def save_config(self, values: dict[str, Any], hermes_home: str) -> None:

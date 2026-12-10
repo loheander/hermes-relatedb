@@ -21,6 +21,13 @@ run, when no provider or model is chosen. A configured fallback does not stop a
 run; it is shown in the run report and ``--status``, and a run that Hermes answered
 through a fallback records the answering provider and model, ``fellBack`` and the
 ``intendedModel``.
+
+Strict route mode (ADR-0016, ``dream_fallback: refuse``): the run refuses before any
+call when the slot has a ``fallback_chain`` or when nothing prevents the implicit
+main-model fallback (``relatedb_memory.strict``). The call runs inside a Dream scope
+that the fallback guard and the request observer recognise. A result from another
+model or base URL is discarded and recorded as ``failed`` with reason
+``route_violated``. With ``allow`` none of this runs.
 """
 
 from __future__ import annotations
@@ -31,12 +38,14 @@ import os
 import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import config as _config
+from . import strict as _strict
 from .embedder import Embedder, format_vector, get_embedder
 from .route import HOW_TO_SET, RouteUnavailable, SlotRoute, resolve_route
 from .store import RelateStore
@@ -108,6 +117,7 @@ class DreamResult:
     fell_back: bool = False
     intended_model: str | None = None
     report: list[str] = field(default_factory=list)  # route and fallback lines for the user
+    reason: str | None = None  # why a strict run refused or failed, e.g. ``route_violated``
 
     def summary(self) -> dict[str, Any]:
         summary = {
@@ -125,6 +135,8 @@ class DreamResult:
         }
         if self.fell_back:
             summary.update(fell_back=True, intended_model=self.intended_model)
+        if self.reason:
+            summary["reason"] = self.reason
         return summary
 
 
@@ -467,6 +479,8 @@ def run_dream(
     if limit is not None:
         config = replace(config, dream_batch_size=int(limit))
     _register_auxiliary_task(ctx)  # a manual run may start from a context that never ran register()
+    if config.dream_fallback == "refuse":
+        _strict.register_hooks(ctx)  # likewise for the strict route hooks
     try:
         route: SlotRoute | None = resolve_route(ctx, TASK_KEY)
         route_error = None
@@ -548,6 +562,17 @@ def _run(
             provider=intended.get("provider"), model=intended.get("model"),
         )
     assert route is not None
+    strict = config.dream_fallback == "refuse"
+    if strict:
+        refused = _strict_refusal(route)
+        if refused is not None:
+            reason, message = refused
+            batch_ids = []
+            _record_run(store, props_for("refused", failures=[message], extra={"error": message, "reason": reason}))
+            return DreamResult(
+                "refused", 1, message, run_id, dry_run, failures=[message],
+                provider=route.provider, model=route.model, report=report, reason=reason,
+            )
 
     batch = _select_batch(store.run, before, config.dream_batch_size)
     batch_ids = [row["id"] for row in batch]
@@ -561,11 +586,19 @@ def _run(
     every: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     answered: dict[str, Any] = {}
+    scope: _strict.DreamScope | None = None
     try:
-        result = _call_model(ctx, batch, timeout=timeout, retries=retries)
+        with _strict.dream_scope(route) if strict else nullcontext(None) as scope:
+            result = _call_model(ctx, batch, timeout=timeout, retries=retries)
         provider = _text_or(getattr(result, "provider", None), route.provider)
         model = _text_or(getattr(result, "model", None), route.model)
         answered = {"provider": provider, "model": model}
+        if scope is not None:
+            violation = _strict.verify(route, provider, model, scope.attempts)
+            if violation is not None:
+                if not same_route(route.provider, route.model, provider, model):
+                    answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
+                raise _strict.RouteViolation(violation)
         if not same_route(route.provider, route.model, provider, model, route.fallback_chain):
             answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
             report.append(
@@ -593,18 +626,32 @@ def _run(
         applied = _publish(store, props=props, batch_ids=batch_ids, facts=facts, profiles=profiles, now=now)
     except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
         message = f"{type(exc).__name__}: {exc}"
+        reason = None
+        violation = str(exc) if isinstance(exc, _strict.RouteViolation) else None
+        if violation is None and scope is not None:  # a failed strict call may still have reached another model
+            violation = _strict.verify(route, "", "", scope.attempts)
+        if violation is not None:
+            reason = _strict.ROUTE_VIOLATED
+            message = (
+                f"Possible leak: {violation}. Dream Mode is in strict route mode (dream_fallback: refuse), "
+                "so the result was discarded and nothing was applied."
+            )
+            report.append(f"Warning: {message}")
         _LOG.warning("relatedb dream run %s failed: %s", run_id, message)
         try:
             _record_run(
                 store,
-                props_for("failed", proposals=every, rejected=rejected, failures=[message], extra={**answered, "error": message}),
+                props_for(
+                    "failed", proposals=every, rejected=rejected, failures=[message],
+                    extra={**answered, "error": message, "reason": reason},
+                ),
             )
         except Exception:
             _LOG.warning("relatedb dream run %s: could not record the failure", run_id, exc_info=True)
         return DreamResult(
             "failed", 1, message, run_id, dry_run, len(batch_ids), len(every), 0, len(rejected), [message],
             provider=answered.get("provider", route.provider), model=answered.get("model", route.model),
-            fell_back=bool(answered.get("fellBack")), intended_model=route.model, report=report,
+            fell_back=bool(answered.get("fellBack")), intended_model=route.model, report=report, reason=reason,
         )
 
     if config.dedupe and not dry_run:
@@ -623,6 +670,25 @@ def _run(
         provider=answered["provider"], model=answered["model"], fell_back=fell_back,
         intended_model=route.model, report=report,
     )
+
+
+def _strict_refusal(route: SlotRoute) -> tuple[str, str] | None:
+    """Why a strict run must not start on ``route`` (reason, message), or None (ADR-0016)."""
+    if route.fallback_chain:
+        chain = ", ".join(f"provider {p}, model {m}" for p, m in route.fallback_chain)
+        return "fallback_configured", (
+            f"Dream Mode refused: dream_fallback is refuse, but auxiliary task {TASK_KEY!r} has a fallback_chain "
+            f"({chain}) that would receive the excerpts if the chosen model fails. Remove "
+            f"auxiliary.{TASK_KEY}.fallback_chain from the Hermes config.yaml, or set dream_fallback to allow."
+        )
+    guarantee = _strict.guarantee(route)
+    if guarantee.kind == _strict.NONE:
+        return "no_guarantee", (
+            f"Dream Mode refused: dream_fallback is refuse, but nothing prevents Hermes from falling back from "
+            f"auxiliary task {TASK_KEY!r} to the chat model: {guarantee.detail}. Set dream_fallback to allow to run "
+            "with fallback, or fix the cause above."
+        )
+    return None
 
 
 def _bare_model(model: str) -> str:
@@ -677,16 +743,38 @@ def describe_route(ctx: Any = None) -> dict[str, Any]:
         }
 
 
+def _fallback_status(ctx: Any, config: _config.RelateDBConfig) -> dict[str, Any]:
+    """``fallback_mode`` and, in strict mode, how the implicit fallback is prevented (ADR-0016)."""
+    view: dict[str, Any] = {"fallback_mode": config.dream_fallback}
+    if config.dream_fallback != "refuse":
+        return view
+    if ctx is not None:
+        _strict.register_hooks(ctx)
+    try:
+        route = resolve_route(ctx, TASK_KEY)
+    except RouteUnavailable as exc:
+        view.update(guarantee=_strict.NONE, guarantee_detail=f"cannot resolve the route of auxiliary task {TASK_KEY!r}: {exc}")
+        return view
+    guarantee = _strict.guarantee(route)
+    view["guarantee"] = guarantee.kind
+    if guarantee.detail:
+        view["guarantee_detail"] = guarantee.detail
+    if route.fallback_chain:
+        view["strict_refusal"] = f"auxiliary task {TASK_KEY!r} has a fallback_chain, so strict runs refuse"
+    return view
+
+
 def status(home: str | None = None, *, ctx: Any = None, db_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    """Read-only view of the route, the last run, pending work and the checkpoint."""
+    """Read-only view of the route, the fallback mode, the last run, pending work and the checkpoint."""
     from .storage import connect_read_only
 
     route = describe_route(ctx)
-    empty = {
-        "route": route, "last_run": None, "pending_episodes": 0, "checkpoint": None, "profile_proposals": 0,
-        "idle_seconds": None,
-    }
     config = _profile_config(home, db_path)
+    mode = _fallback_status(ctx, config)
+    empty = {
+        "route": route, **mode, "last_run": None, "pending_episodes": 0, "checkpoint": None,
+        "profile_proposals": 0, "idle_seconds": None,
+    }
     if not config.db_path.exists():
         return empty
     conn = connect_read_only(config.db_path)
@@ -701,7 +789,7 @@ def status(home: str | None = None, *, ctx: Any = None, db_path: str | os.PathLi
             "r.startedAt AS started_at, r.finishedAt AS finished_at, r.episodes AS episodes, "
             "r.proposals AS proposals, r.applied AS applied, r.rejected AS rejected, r.failures AS failures, "
             "r.provider AS provider, r.model AS model, r.error AS error, r.fellBack AS fell_back, "
-            "r.intendedModel AS intended_model "
+            "r.intendedModel AS intended_model, r.reason AS reason "
             "ORDER BY r.startedAt DESC LIMIT 1"
         )
         newest = query("MATCH (ep:Episode) RETURN max(ep.at) AS at")
@@ -727,11 +815,14 @@ def status(home: str | None = None, *, ctx: Any = None, db_path: str | os.PathLi
             last_run["error"] = row["error"]
         if row.get("fell_back"):
             last_run.update(fell_back=True, intended_model=row.get("intended_model"))
+        if row.get("reason"):
+            last_run["reason"] = row["reason"]
     idle = None
     if newest and newest[0]["at"]:
         idle = max(0.0, (datetime.now(timezone.utc) - _parse_time(newest[0]["at"])).total_seconds())
     return {
         "route": route,
+        **mode,
         "last_run": last_run,
         "pending_episodes": pending,
         "checkpoint": checkpoint,
@@ -759,8 +850,15 @@ def _register_auxiliary_task(ctx: Any) -> None:
 
 
 def register(ctx: Any, *, embedder: Embedder | None = None) -> None:
-    """Register the auxiliary task and the idle task when ``dream`` is true; otherwise do nothing."""
+    """Register the auxiliary task and the idle task when ``dream`` is true.
+
+    With ``dream_fallback: refuse`` the strict route hooks are registered whatever ``dream``
+    says, so a manual run from this context has them (ADR-0016). With the defaults
+    (``dream`` false, ``dream_fallback`` allow) nothing is registered.
+    """
     config = _config.resolve_config(hermes_home())
+    if config.dream_fallback == "refuse":
+        _strict.register_hooks(ctx)
     if not config.dream:
         return
     _register_auxiliary_task(ctx)

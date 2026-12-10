@@ -36,6 +36,10 @@ DEFAULT_DREAM = False
 DEFAULT_DREAM_INTERVAL_HOURS = 24.0
 DEFAULT_DREAM_MIN_IDLE_HOURS = 2.0
 DEFAULT_DREAM_BATCH_SIZE = 50
+#: ``allow``: Hermes may fall back when the Dream model fails (ADR-0010).
+#: ``refuse``: strict route mode, the excerpts reach only the chosen model (ADR-0016).
+DREAM_FALLBACK_MODES = ("allow", "refuse")
+DEFAULT_DREAM_FALLBACK = "allow"
 
 CONFIG_FILENAME = "config.yaml"
 PROVIDER_NAME = "relatedb-memory"
@@ -56,6 +60,7 @@ ENV_VARS = {
     "dream_interval_hours": "RELATEDB_DREAM_INTERVAL_HOURS",
     "dream_min_idle_hours": "RELATEDB_DREAM_MIN_IDLE_HOURS",
     "dream_batch_size": "RELATEDB_DREAM_BATCH_SIZE",
+    "dream_fallback": "RELATEDB_DREAM_FALLBACK",
 }
 
 _TRUE = {"1", "true", "yes", "on"}
@@ -80,6 +85,7 @@ class RelateDBConfig:
     dream_interval_hours: float = DEFAULT_DREAM_INTERVAL_HOURS
     dream_min_idle_hours: float = DEFAULT_DREAM_MIN_IDLE_HOURS
     dream_batch_size: int = DEFAULT_DREAM_BATCH_SIZE
+    dream_fallback: str = DEFAULT_DREAM_FALLBACK
 
 
 def default_db_path(hermes_home: str | os.PathLike[str], snapshot_format: str) -> Path:
@@ -174,6 +180,13 @@ def _parse_format(value: Any, key: str = "snapshot_format") -> str:
     return text
 
 
+def _parse_choice(value: Any, key: str, choices: tuple[str, ...]) -> str:
+    text = str(value).strip().lower()
+    if text not in choices:
+        raise ValueError(f"{key} must be one of {', '.join(choices)}, got {value!r}")
+    return text
+
+
 def _parse_text(value: Any, key: str) -> str:
     text = str(value).strip()
     if not text:
@@ -244,6 +257,7 @@ def resolve_config(
     interval_raw = pick("dream_interval_hours")
     min_idle_raw = pick("dream_min_idle_hours")
     batch_raw = pick("dream_batch_size")
+    fallback_raw = pick("dream_fallback")
     return RelateDBConfig(
         hermes_home=home,
         db_path=db_path,
@@ -277,6 +291,11 @@ def resolve_config(
         dream_batch_size=(
             DEFAULT_DREAM_BATCH_SIZE if batch_raw is None else _parse_top_k(batch_raw, "dream_batch_size")
         ),
+        dream_fallback=(
+            DEFAULT_DREAM_FALLBACK
+            if fallback_raw is None
+            else _parse_choice(fallback_raw, "dream_fallback", DREAM_FALLBACK_MODES)
+        ),
     )
 
 
@@ -294,6 +313,7 @@ _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
     "dream_interval_hours": lambda v, k: _parse_hours(v, k, minimum_exclusive=True),
     "dream_min_idle_hours": lambda v, k: _parse_hours(v, k),
     "dream_batch_size": lambda v, k: _parse_top_k(v, k),
+    "dream_fallback": lambda v, k: _parse_choice(v, k, DREAM_FALLBACK_MODES),
 }
 
 

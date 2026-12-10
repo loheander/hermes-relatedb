@@ -35,22 +35,46 @@ What the fake reproduces from the host:
 - ``ctx.resolve_task(key)`` reads the route without a call, like the private
   ``_resolve_task_provider_model``; it never records a call.
 
+Plugin hooks (Hermes v1.0.0, commit 2e0157dd: ``hermes_cli/plugins.py``
+``get_plugin_error_classification`` and ``has_hook``, ``agent/error_classifier.py``
+``classify_api_error``, ``agent/auxiliary_error_policy.py`` ``fallback_label``,
+``agent/auxiliary_hooks.py``), used by strict route mode (ADR-0016):
+
+- ``ctx.register_hook(name, callback)`` stores callbacks in registration order.
+- ``pre_auxiliary_call`` fires once per physical request of a slot call, with
+  ``aux_task``, ``provider``, ``model``, ``base_url`` and ``retry_count``, run in a
+  copied context on another thread, as Hermes runs bounded observers.
+  ``ctx.llm.serve_from(provider, model, base_url)`` fakes the base URL a route's
+  client reports (default: the slot's ``base_url`` for the slot route, else "").
+- On a failed request ``ctx.host.classify_api_error`` consults the
+  ``transform_api_error_classification`` hooks first (first valid verdict wins, the
+  reason must name a ``FailoverReason``), else classifies by status. A plugin
+  verdict with ``should_fallback`` false sets ``hook_declines_fallback``: Hermes then
+  still retries a transient error on the same model, but skips every fallback rung
+  (the slot's ``fallback_chain`` and the implicit chat-model fallback) and raises.
+- ``ctx.host.safe_worker`` mimics safe-worker mode: no hook is consulted or fired.
+  ``ctx.host.main_fallback_opt_out(key)`` is None, as Hermes v1.0.0 has no per-task
+  ``allow_main_fallback``.
+
 Deliberate simplifications: the trust policy is reduced to "a task key must have
 been registered through ``register_auxiliary_task``" (built-in keys,
 ``allow_*_override``, ``inherit_from`` are not modelled); each fallback target gets
 one request, without transient retries and without backoff; no state file, idle
-polling, or threading; JSON schema validation of scripted responses is not
-performed; the async path and the ``transform_api_error_classification`` hook are
-not modelled. Only the sync ``complete_structured`` is provided.
+polling, or threading beyond the observer thread; JSON schema validation of
+scripted responses is not performed; the async path is not modelled. Only the sync
+``complete_structured`` is provided.
 
 Nothing here implements Dream Mode behaviour.
 """
 
 from __future__ import annotations
 
+import contextvars
+import enum
 import json
 import math
 import re
+import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional, Sequence
@@ -112,6 +136,38 @@ class BadRequestError(ProviderError):
 
 class AuthenticationError(ProviderError):
     status_code = 401
+
+
+class FailoverReason(enum.Enum):
+    """The subset of ``agent.error_classifier.FailoverReason`` the fake classifies into."""
+
+    auth = "auth"
+    rate_limit = "rate_limit"
+    overloaded = "overloaded"
+    server_error = "server_error"
+    timeout = "timeout"
+    format_error = "format_error"
+    unknown = "unknown"
+
+
+@dataclass
+class ClassifiedError:
+    """Shaped like ``agent.error_classifier.ClassifiedError``."""
+
+    reason: FailoverReason
+    status_code: Optional[int] = None
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    message: str = ""
+    error_context: dict[str, Any] = field(default_factory=dict)
+    retryable: bool = True
+    should_compress: bool = False
+    should_rotate_credential: bool = False
+    should_fallback: bool = False
+
+
+CLASSIFICATION_HOOK = "transform_api_error_classification"
+PRE_AUXILIARY_CALL = "pre_auxiliary_call"
 
 
 @dataclass
@@ -225,6 +281,8 @@ class FakeHost:
 
     def __init__(self, aux_tasks: Optional[dict[str, dict[str, Any]]] = None) -> None:
         self.aux_tasks = aux_tasks if aux_tasks is not None else {}
+        self.hooks: dict[str, list[Callable[..., Any]]] = {}
+        self.safe_worker = False
         self.host_config: dict[str, Any] = {
             "model": {"provider": "fake-chat-provider", "default": "fake-chat-model"},
             "auxiliary": {},
@@ -248,6 +306,69 @@ class FakeHost:
         if _is_auto(provider) or not name:
             return None
         return Route(provider, name)
+
+    # -- plugin hooks (Hermes v1.0.0) --
+
+    def has_hook(self, name: str) -> bool:
+        return not self.safe_worker and bool(self.hooks.get(name))
+
+    def invoke_hook(self, name: str, **kwargs: Any) -> list[Any]:
+        """Run every callback, isolating failures, like ``hermes_cli.plugins.invoke_hook``."""
+        if self.safe_worker:
+            return []
+        results = []
+        for callback in list(self.hooks.get(name, [])):
+            try:
+                results.append(callback(**kwargs))
+            except Exception:
+                pass
+        return results
+
+    def safe_worker_enabled(self) -> bool:
+        return self.safe_worker
+
+    def main_fallback_opt_out(self, key: str) -> Optional[bool]:
+        return None  # Hermes v1.0.0 has no per-task allow_main_fallback
+
+    def get_plugin_error_classification(self, **kwargs: Any) -> Optional[dict[str, Any]]:
+        """First valid ``transform_api_error_classification`` verdict, sanitised; else None."""
+        for result in self.invoke_hook(CLASSIFICATION_HOOK, **kwargs):
+            reason = result.get("reason") if isinstance(result, dict) else None
+            try:
+                reason = reason if isinstance(reason, FailoverReason) else FailoverReason(str(reason).strip().lower())
+            except ValueError:
+                continue
+            winner: dict[str, Any] = {"reason": reason}
+            for key in ("retryable", "should_compress", "should_rotate_credential", "should_fallback"):
+                if key in result:
+                    winner[key] = bool(result[key])
+            if isinstance(result.get("message"), str) and result["message"].strip():
+                winner["message"] = result["message"].strip()[:500]
+            return winner
+        return None
+
+    def classify_api_error(self, error: BaseException, *, provider: str = "", model: str = "",
+                           **_: Any) -> ClassifiedError:
+        """Plugin hooks first, then the status of a ``ProviderError``."""
+        status = getattr(error, "status_code", None)
+        plugin = self.get_plugin_error_classification(
+            provider=provider, model=model, status_code=status, error_type=type(error).__name__,
+            error_message=str(error), error=error,
+        )
+        if plugin is not None:
+            hints = {k: plugin[k] for k in ("retryable", "should_compress", "should_rotate_credential",
+                                            "should_fallback") if k in plugin}
+            context = {"hook_declines_fallback": True} if plugin.get("should_fallback") is False else {}
+            return ClassifiedError(plugin["reason"], status, provider, model, plugin.get("message", str(error)),
+                                   context, **hints)
+        if isinstance(error, TimeoutError):
+            reason = FailoverReason.timeout
+        else:
+            reason = {429: FailoverReason.rate_limit, 400: FailoverReason.format_error, 401: FailoverReason.auth}.get(
+                status, FailoverReason.server_error if isinstance(status, int) and status >= 500 else FailoverReason.unknown)
+        falls_back = bool(getattr(error, "falls_back", False))
+        return ClassifiedError(reason, status, provider, model, str(error), {},
+                               retryable=bool(getattr(error, "transient", False)), should_fallback=falls_back)
 
     def resolve_task(self, key: str) -> ResolvedTask:
         cfg = self.effective_task_config(key)
@@ -274,6 +395,7 @@ class FakeLlm:
         self._plugin_id = plugin_id
         self._queue: list[dict[str, Any]] = []
         self._failures: dict[tuple[str, str], list[Any]] = {}
+        self._base_urls: dict[tuple[str, str], str] = {}
         self.calls: list[LlmCall] = []
         self.usage = PluginLlmUsage()
 
@@ -291,6 +413,11 @@ class FakeLlm:
     def route_fails(self, provider: str, model: str, error: ProviderError, *, times: Optional[int] = None) -> "FakeLlm":
         """Requests to ``provider``/``model`` raise ``error``: ``times`` times, or always when None."""
         self._failures[(provider, model)] = [error, times]
+        return self
+
+    def serve_from(self, provider: str, model: str, base_url: str) -> "FakeLlm":
+        """Requests to ``provider``/``model`` reach ``base_url`` (what ``pre_auxiliary_call`` reports)."""
+        self._base_urls[(provider, model)] = base_url
         return self
 
     @property
@@ -360,8 +487,22 @@ class FakeLlm:
         plan = self._plan(slot, provider, model)
         retries = self.host.transient_retries
         first_error: Optional[ProviderError] = None
+        slot_url = str(self.host.effective_task_config(slot).get("base_url") or "") if slot in self._aux_tasks else ""
 
-        def attempt(route: Route) -> PluginLlmStructuredResult:
+        def observe(route: Route, retry_count: int) -> None:
+            if not (slot and slot.lower() != "auto" and self.host.has_hook(PRE_AUXILIARY_CALL)):
+                return
+            base_url = self._base_urls.get((route.provider, route.model), slot_url if route == plan[0] else "")
+            payload = dict(aux_task=slot, provider=route.provider, model=route.model, base_url=base_url,
+                           retry_count=retry_count)
+            context = contextvars.copy_context()  # Hermes runs bounded observers on a worker thread
+            worker = threading.Thread(target=context.run,
+                                      args=(lambda: self.host.invoke_hook(PRE_AUXILIARY_CALL, **payload),))
+            worker.start()
+            worker.join()
+
+        def attempt(route: Route, retry_count: int = 0) -> PluginLlmStructuredResult:
+            observe(route, retry_count)
             self.calls.append(LlmCall(instructions, tuple(input), json_schema, json_mode, schema_name,
                                       system_prompt, provider, model, temperature, max_tokens, timeout,
                                       agent_id, profile, purpose, task, route.provider, route.model,
@@ -381,12 +522,17 @@ class FakeLlm:
 
         for index, route in enumerate(plan):
             tries = 1 + retries if index == 0 else 1
-            for _ in range(tries):
+            for retry_count in range(tries):
                 try:
-                    return attempt(route)
+                    return attempt(route, retry_count)
                 except ProviderError as exc:
                     if first_error is None:
                         first_error = exc
+                    verdict = self.host.classify_api_error(exc, provider=route.provider, model=route.model)
+                    if verdict.error_context.get("hook_declines_fallback"):
+                        if exc.transient and retry_count + 1 < tries:
+                            continue  # same-model retries still happen
+                        raise  # a hook declined fallback: no other rung is tried
                     if index == 0 and not exc.falls_back:
                         raise  # 400 and 401 never fall back
                     if not exc.transient:
@@ -442,6 +588,7 @@ class FakePluginContext:
         self.host = FakeHost()
         self.aux_tasks: dict[str, dict[str, Any]] = self.host.aux_tasks
         self.idle_tasks: dict[str, IdleTaskSpec] = {}
+        self.hooks: dict[str, list[Callable[..., Any]]] = self.host.hooks
         self.llm = FakeLlm(plugin_id=plugin_id, host=self.host)
         self._runs: dict[str, tuple[Optional[datetime], int]] = {}
 
@@ -458,6 +605,12 @@ class FakePluginContext:
         """Read the slot's route without sending anything (the host offers this only through
         private helpers or the raw config)."""
         return self.host.resolve_task(key)
+
+    def register_hook(self, hook_name: str, callback: Callable[..., Any]) -> None:
+        """``PluginContext.register_hook``: callbacks run in registration order."""
+        if not callable(callback):
+            raise ValueError(f"hook {hook_name!r}: callback must be callable")
+        self.hooks.setdefault(hook_name, []).append(callback)
 
     def register_idle_task(
         self, name: str, fn: Callable[[IdleTaskRun], Optional[str]], *, interval_hours: float,

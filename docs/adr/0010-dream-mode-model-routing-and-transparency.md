@@ -1,7 +1,7 @@
 # ADR-0010: Dream Mode model routing and transparency
 
-- Status: Proposed
-- Date: 2026-11-22
+- Status: Accepted
+- Date: 2026-12-10
 - Relates to: #33 (Dream Mode), #56, #76, ADR-0009
 
 ## Context

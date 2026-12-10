@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `docs/context-graph/` is now a gitignored build artifact (ADR-0015, amends ADR-0004). Build it with `make index-specs`; `tools/index_specs.py --query` rebuilds it before reading. CI builds the store instead of checking a committed copy, and the `relate-json` diff driver is removed.
+- The development lockfile now pins `relate-db` 1.6.0 (was 1.0.1), and the demo store in `examples/demo-memory/` is rebuilt with it. relate-db 1.6 names its lock markers `.relate.*` instead of `.cypherlite.*` and refuses to open a store with the old markers read-only, so `cli.py status` and `query` fail on such a store until it has been opened writable once (the memory provider does this at startup). The supported range in `plugin.yaml` is unchanged.
 
 ## [1.3.0] - 2026-11-20
 

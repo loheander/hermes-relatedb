@@ -109,7 +109,7 @@ uv run python cli.py status --path examples/demo-memory   # node, relationship a
 
 ## Where the data lives
 
-- **In this repo:** [`examples/demo-memory/`](examples/demo-memory/), a persistent Relate directory store (JSON codec). The graph is in [`graph.json`](examples/demo-memory/graph.json); `manifest.json`, `wal/` and the `.cypherlite` files are Relate's own metadata. Rebuild it with `uv run python examples/build_demo_store.py`.
+- **In this repo:** [`examples/demo-memory/`](examples/demo-memory/), a persistent Relate directory store (JSON codec). The graph is in [`graph.json`](examples/demo-memory/graph.json); `manifest.json`, `wal/` and the `.relate` files are Relate's own metadata. Rebuild it with `uv run python examples/build_demo_store.py`.
 - **In a Hermes install:** `<hermes_home>/memory/` (Parquet directory) for each profile, or wherever `db_path` points. `hermes relatedb-memory status` prints the path.
 
 ---

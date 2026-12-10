@@ -50,12 +50,12 @@ def test_second_run_writes_nothing(repo: Path):
 def test_store_is_directory_with_json_codec(repo: Path):
     store = repo / "docs" / "context-graph"
     index_specs.index(repo, store)
-    for name in ("graph.json", "manifest.json", ".cypherlite/schema/schema.cypher"):
+    for name in ("graph.json", "manifest.json", ".relate/schema/schema.cypher"):
         assert (store / name).is_file()
     assert (store / "wal").is_dir()
     assert not list(store.rglob("*.rl"))
     assert '"codec": "json"' in (store / "manifest.json").read_text()
-    assert "FULLTEXT INDEX `terms`" in (store / ".cypherlite/schema/schema.cypher").read_text()
+    assert "FULLTEXT INDEX `terms`" in (store / ".relate/schema/schema.cypher").read_text()
 
 
 def test_readonly_queries_do_not_dirty_store(repo: Path):

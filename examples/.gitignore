@@ -1,2 +1,2 @@
-# Relate needs the .cypherlite.lock role markers; the writer markers are runtime-only.
-.cypherlite.writer
+# Relate needs the .relate.lock role markers; the writer markers are runtime-only.
+.relate.writer

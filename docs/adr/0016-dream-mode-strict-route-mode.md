@@ -1,6 +1,6 @@
 # ADR-0016: Dream Mode strict route mode
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 - Amends: ADR-0010
 - Relates to: #76, #33, ADR-0009
@@ -15,6 +15,8 @@ The installed Hermes v1.0.0 (commit 2e0157dd) still has no per-task opt-out: `al
 - `pre_auxiliary_call` fires once per physical auxiliary request with `aux_task`, `provider`, `model` and `base_url`. It is an observer: fail-open, time-bounded, run in a copied context on a worker thread, fired only for relayed calls and skipped in safe-worker mode.
 
 `PluginLlmStructuredResult` names the answering `provider` and `model`, not the base URL.
+
+The requester clarified in follow-up comments on #76 that the underlying goal is to stay within one provider subscription. A user can reach that goal without this ADR by configuring the main model and every fallback model within that provider. Strict mode is for users who need more than that: excerpts must reach only the chosen model.
 
 ## Decision
 
@@ -31,6 +33,10 @@ The installed Hermes v1.0.0 (commit 2e0157dd) still has no per-task opt-out: `al
 - **Status.** `dream --status` shows `fallback_mode` and, with `refuse`, `guarantee` (`upstream_opt_out`, `guard` or `none`) with the reason for `none`. `last_run.reason` shows `route_violated`, `fallback_configured` or `no_guarantee` when set. `(:DreamRun)` gains the optional `reason` property.
 
 ## Consequences
+
+- The promise is best effort. The plugin does what it can to ensure zero fallback and claims no more than it checks. A failing self-test means strict runs refuse; it is an accepted outcome, not a defect to work around.
+- `allow` stays the default because most installs prefer that a Dream run completes over failing on a transient model error. Users who value the model choice over availability opt in to `refuse`; that trade is theirs to make.
+- The self-test probes one error class, a synthetic 503. Another plugin registered on the same hook could still win for other errors. This is accepted for now and tracked in a follow-up issue together with retiring the guard once Hermes ships `allow_main_fallback`.
 
 - A user who needs excerpts to reach only the chosen model can have that on Hermes v1.0.0 without an upstream change, and can check with `--status` whether it is in place before any excerpt leaves the machine.
 - The guard relies on hook behaviour that Hermes does not document as an API, checked against v1.0.0 and the synchronous `complete_structured` path that Dream Mode uses. A Hermes upgrade can break it; the self-test then fails and strict runs refuse instead of leaking. When Hermes ships `allow_main_fallback`, the plugin prefers it, and the guard can be retired in a later ADR.

@@ -268,3 +268,60 @@ def test_400_and_401_never_fall_back(fake_ctx, error):
     with pytest.raises(type(error)):
         _call(fake_ctx)
     assert len(fake_ctx.llm.calls) == 1
+
+
+# -- Hermes v1.0.0 plugin hooks -------------------------------------------------------------------
+
+
+def _declining_hook(**kwargs):
+    return {"reason": "server_error", "should_fallback": False}
+
+
+def test_a_hook_declining_fallback_keeps_same_model_retries_and_skips_every_fallback(fake_ctx):
+    _slot_ctx(fake_ctx, provider="dream-cloud", model="dream-small",
+              fallback_chain=[{"provider": "fb", "model": "fb-paid"}])
+    fake_ctx.register_hook("transform_api_error_classification", _declining_hook)
+    fake_ctx.llm.route_fails("dream-cloud", "dream-small", InternalServerError("boom")).script({})
+    with pytest.raises(InternalServerError):
+        _call(fake_ctx)
+    assert [c.routed_model for c in fake_ctx.llm.calls] == ["dream-small"] * 3
+    assert fake_ctx.llm.pending == 1
+
+
+def test_a_hook_returning_none_or_an_invalid_reason_leaves_the_fallback_in_place(fake_ctx):
+    _slot_ctx(fake_ctx, provider="dream-cloud", model="dream-small")
+    fake_ctx.register_hook("transform_api_error_classification", lambda **kw: None)
+    fake_ctx.register_hook("transform_api_error_classification", lambda **kw: {"reason": "nope", "should_fallback": False})
+    fake_ctx.llm.route_fails("dream-cloud", "dream-small", RateLimitError("slow")).script({})
+    assert _call(fake_ctx).model == "chat-premium"
+
+
+def test_safe_worker_mode_consults_no_hook(fake_ctx):
+    _slot_ctx(fake_ctx, provider="dream-cloud", model="dream-small")
+    fake_ctx.register_hook("transform_api_error_classification", _declining_hook)
+    fake_ctx.host.safe_worker = True
+    assert not fake_ctx.host.has_hook("transform_api_error_classification")
+    fake_ctx.llm.route_fails("dream-cloud", "dream-small", RateLimitError("slow")).script({})
+    assert _call(fake_ctx).model == "chat-premium"
+
+
+def test_classifier_consults_hooks_before_the_status(fake_ctx):
+    assert fake_ctx.host.classify_api_error(InternalServerError("x")).should_fallback is True
+    fake_ctx.register_hook("transform_api_error_classification", _declining_hook)
+    verdict = fake_ctx.host.classify_api_error(InternalServerError("x"))
+    assert verdict.should_fallback is False and verdict.error_context == {"hook_declines_fallback": True}
+
+
+def test_pre_auxiliary_call_fires_per_physical_request_on_another_thread(fake_ctx):
+    import threading
+
+    _slot_ctx(fake_ctx, provider="dream-cloud", model="dream-small", base_url="http://dream.local/v1")
+    seen = []
+    fake_ctx.register_hook("pre_auxiliary_call", lambda **kw: seen.append((kw, threading.current_thread())))
+    fake_ctx.llm.route_fails("dream-cloud", "dream-small", InternalServerError("boom")).script({})
+    fake_ctx.llm.serve_from("chat-cloud", "chat-premium", "http://chat.local/v1")
+    _call(fake_ctx)
+    assert [(kw["model"], kw["base_url"], kw["retry_count"]) for kw, _ in seen] == [
+        ("dream-small", "http://dream.local/v1", 0), ("dream-small", "http://dream.local/v1", 1),
+        ("dream-small", "http://dream.local/v1", 2), ("chat-premium", "http://chat.local/v1", 0)]
+    assert all(kw["aux_task"] == SLOT and thread is not threading.current_thread() for kw, thread in seen)

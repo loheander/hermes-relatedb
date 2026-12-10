@@ -32,6 +32,10 @@ DEFAULT_CAPTURED_SHARE = 0.5
 DEFAULT_DEDUPE = True
 DEFAULT_DEDUPE_THRESHOLD = 0.92
 DEFAULT_MIRROR_BUILTIN_MEMORY = True
+DEFAULT_DREAM = False
+DEFAULT_DREAM_INTERVAL_HOURS = 24.0
+DEFAULT_DREAM_MIN_IDLE_HOURS = 2.0
+DEFAULT_DREAM_BATCH_SIZE = 50
 
 CONFIG_FILENAME = "config.yaml"
 PROVIDER_NAME = "relatedb-memory"
@@ -48,6 +52,10 @@ ENV_VARS = {
     "dedupe": "RELATEDB_DEDUPE",
     "dedupe_threshold": "RELATEDB_DEDUPE_THRESHOLD",
     "mirror_builtin_memory": "RELATEDB_MIRROR_BUILTIN_MEMORY",
+    "dream": "RELATEDB_DREAM",
+    "dream_interval_hours": "RELATEDB_DREAM_INTERVAL_HOURS",
+    "dream_min_idle_hours": "RELATEDB_DREAM_MIN_IDLE_HOURS",
+    "dream_batch_size": "RELATEDB_DREAM_BATCH_SIZE",
 }
 
 _TRUE = {"1", "true", "yes", "on"}
@@ -68,6 +76,10 @@ class RelateDBConfig:
     dedupe: bool = DEFAULT_DEDUPE
     dedupe_threshold: float = DEFAULT_DEDUPE_THRESHOLD
     mirror_builtin_memory: bool = DEFAULT_MIRROR_BUILTIN_MEMORY
+    dream: bool = DEFAULT_DREAM
+    dream_interval_hours: float = DEFAULT_DREAM_INTERVAL_HOURS
+    dream_min_idle_hours: float = DEFAULT_DREAM_MIN_IDLE_HOURS
+    dream_batch_size: int = DEFAULT_DREAM_BATCH_SIZE
 
 
 def default_db_path(hermes_home: str | os.PathLike[str], snapshot_format: str) -> Path:
@@ -140,6 +152,18 @@ def _parse_share(value: Any, key: str = "captured_share") -> float:
         raise ValueError(f"{key} must be a number between 0 and 1, got {value!r}") from None
     if not 0 <= number <= 1:
         raise ValueError(f"{key} must be a number between 0 and 1, got {value!r}")
+    return number
+
+
+def _parse_hours(value: Any, key: str, *, minimum_exclusive: bool = False) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{key} must be a number of hours, got {value!r}")
+    try:
+        number = float(str(value).strip()) if not isinstance(value, (int, float)) else float(value)
+    except ValueError:
+        raise ValueError(f"{key} must be a number of hours, got {value!r}") from None
+    if number != number or number in (float("inf"), float("-inf")) or number < 0 or (minimum_exclusive and number == 0):
+        raise ValueError(f"{key} must be a {'positive' if minimum_exclusive else 'non-negative'} number of hours, got {value!r}")
     return number
 
 
@@ -216,6 +240,10 @@ def resolve_config(
     dedupe_raw = pick("dedupe")
     dedupe_thr_raw = pick("dedupe_threshold")
     mirror_raw = pick("mirror_builtin_memory")
+    dream_raw = pick("dream")
+    interval_raw = pick("dream_interval_hours")
+    min_idle_raw = pick("dream_min_idle_hours")
+    batch_raw = pick("dream_batch_size")
     return RelateDBConfig(
         hermes_home=home,
         db_path=db_path,
@@ -235,6 +263,20 @@ def resolve_config(
             if mirror_raw is None
             else _parse_bool(mirror_raw, "mirror_builtin_memory")
         ),
+        dream=DEFAULT_DREAM if dream_raw is None else _parse_bool(dream_raw, "dream"),
+        dream_interval_hours=(
+            DEFAULT_DREAM_INTERVAL_HOURS
+            if interval_raw is None
+            else _parse_hours(interval_raw, "dream_interval_hours", minimum_exclusive=True)
+        ),
+        dream_min_idle_hours=(
+            DEFAULT_DREAM_MIN_IDLE_HOURS
+            if min_idle_raw is None
+            else _parse_hours(min_idle_raw, "dream_min_idle_hours")
+        ),
+        dream_batch_size=(
+            DEFAULT_DREAM_BATCH_SIZE if batch_raw is None else _parse_top_k(batch_raw, "dream_batch_size")
+        ),
     )
 
 
@@ -248,6 +290,10 @@ _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
     "dedupe": _parse_bool,
     "dedupe_threshold": lambda v, k: _parse_share(v, k),
     "mirror_builtin_memory": _parse_bool,
+    "dream": _parse_bool,
+    "dream_interval_hours": lambda v, k: _parse_hours(v, k, minimum_exclusive=True),
+    "dream_min_idle_hours": lambda v, k: _parse_hours(v, k),
+    "dream_batch_size": lambda v, k: _parse_top_k(v, k),
 }
 
 

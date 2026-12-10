@@ -8,8 +8,9 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -200,6 +201,9 @@ class RelateStore:
 
     def submit(self, fn: Callable[[Any], Any], *, timeout: float | None = None) -> Any:
         """Run ``fn(conn)`` on the owning worker thread and return its result."""
+        return self._enqueue(fn, timeout=timeout)
+
+    def _enqueue(self, fn: Callable[[Any], Any], *, timeout: float | None = None) -> Any:
         call_timeout = self._call_timeout if timeout is None else timeout
         future: Future[Any] = Future()
         with self._state_lock:
@@ -217,6 +221,44 @@ class RelateStore:
         except TimeoutError as exc:
             future.cancel()
             raise StoreTimeoutError(f"Store operation timed out after {call_timeout}s") from exc
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Group every ``submit`` made inside the block into one atomic write.
+
+        The block commits when it ends and rolls back when it raises, including a
+        ``BaseException`` such as a killed process. Nothing inside it is visible to
+        another reader before the commit, and a connection closed without a commit
+        discards it. The store has one writer, so the block must be the only caller
+        submitting work while it is open.
+        """
+
+        def _begin(conn: Any) -> None:
+            conn.autocommit = False
+
+        def _commit(conn: Any) -> None:
+            try:
+                conn.commit()
+            finally:
+                conn.autocommit = True
+
+        def _rollback(conn: Any) -> None:
+            try:
+                conn.rollback()
+            finally:
+                conn.autocommit = True
+
+        self._enqueue(_begin)
+        try:
+            yield
+        except BaseException:
+            try:
+                self._enqueue(_rollback)
+            except Exception:
+                pass  # the connection is gone; closing it discards the open transaction
+            raise
+        else:
+            self._enqueue(_commit)
 
     def run(self, cypher: str, /, **params: Any) -> list[dict[str, Any]]:
         """Execute a Cypher statement on the worker thread and return row dicts."""
@@ -295,6 +337,40 @@ class RelateStore:
             else None
         )
         about_keys = list(dict.fromkeys(about))
+        self.submit(
+            self.fact_write_op(
+                fact_id=fact_id,
+                text=text,
+                slot=slot,
+                valid_from=valid_from,
+                recorded_at=recorded_at,
+                episode_id=episode_id,
+                about_keys=about_keys,
+                vec=vec,
+                supersedes_slot=supersedes_slot,
+                origin=origin,
+            )
+        )
+
+    def fact_write_op(
+        self,
+        *,
+        fact_id: str,
+        text: str,
+        slot: str | None,
+        valid_from: str,
+        recorded_at: str,
+        episode_id: str,
+        about_keys: Sequence[str],
+        vec: str | None,
+        supersedes_slot: str | None,
+        origin: str | None,
+    ) -> Callable[[Any], None]:
+        """Return the worker-thread function that writes one fact and its links.
+
+        ``record_fact`` submits it alone; the Dream publish runs it inside a larger
+        transaction so the fact, the checkpoint and the run record commit together.
+        """
 
         def _op(conn: Any) -> None:
             if vec is not None:
@@ -369,7 +445,7 @@ class RelateStore:
                     {"fact_id": fact_id, "old_slot": supersedes_slot},
                 )
 
-        self.submit(_op)
+        return _op
 
     def retract_slot(self, *, slot: str, valid_to: str, closed_at: str) -> int:
         """Close the active fact in ``slot`` without deleting it; return count closed."""

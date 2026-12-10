@@ -237,6 +237,28 @@ def _cmd_cypher(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_dream(args: argparse.Namespace) -> int:
+    from relatedb_memory import dream
+
+    if args.status:
+        print(json.dumps(dream.status()))
+        return 0
+    from relatedb_memory.config import resolve_config
+
+    if not resolve_config(dream.hermes_home()).dream:
+        print("Dream Mode is off. Set memory.relatedb-memory.dream: true (or RELATEDB_DREAM=true) to enable it.", file=sys.stderr)
+        return 1
+    ctx = getattr(args, "_ctx", None)
+    if ctx is None or not hasattr(ctx, "llm"):
+        print("The dream command needs the Hermes plugin context, which this invocation does not have.", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        print("Dry run: this calls the model once and can incur charges; nothing is applied and the checkpoint does not move.")
+    result = dream.run_dream(ctx, mode="manual", dry_run=args.dry_run, embedder=getattr(args, "_embedder", None))
+    print(json.dumps(result.summary()), file=sys.stdout if result.exit_code == 0 else sys.stderr)
+    return result.exit_code
+
+
 def register_cli(parser: argparse.ArgumentParser) -> None:
     """Register subcommands onto the ``hermes relatedb-memory`` parser Hermes hands us.
 
@@ -273,6 +295,14 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     p_cypher.add_argument("query", help="Read-only Cypher query")
     p_cypher.add_argument("--path", default=None, help="Store path override")
     p_cypher.set_defaults(_handler=_cmd_cypher)
+    _register_dream(subparser)
+
+
+def _register_dream(subparser: Any) -> None:
+    p_dream = subparser.add_parser("dream", help="Run Dream Mode once, or inspect it")
+    p_dream.add_argument("--dry-run", action="store_true", help="Call the model and record the run, but apply nothing")
+    p_dream.add_argument("--status", action="store_true", help="Print the last run, pending episodes and checkpoint; reads only")
+    p_dream.set_defaults(_handler=_cmd_dream)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -288,9 +318,12 @@ def relatedb_command(args: argparse.Namespace) -> int:
     return int(handler(args))
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, ctx: Any = None, embedder: Any = None) -> int:
+    """Run the CLI. ``ctx`` is the plugin context the host captured; ``embedder`` mirrors the provider's."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    args._ctx = ctx
+    args._embedder = embedder
     return relatedb_command(args)
 
 

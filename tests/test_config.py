@@ -384,3 +384,16 @@ def test_mirror_builtin_memory_defaults_env_and_validation(tmp_path, schema_modu
         resolve(tmp_path, {"RELATEDB_MIRROR_BUILTIN_MEMORY": "maybe"})
     fields = {f.key: f for f in schema_module.CONFIG_SCHEMA.fields}
     assert (fields["mirror_builtin_memory"].default == "true") is cfg.DEFAULT_MIRROR_BUILTIN_MEMORY
+
+
+def test_dream_defaults_env_and_validation(tmp_path):
+    c = resolve(tmp_path, {})
+    assert c.dream is cfg.DEFAULT_DREAM is False
+    assert (c.dream_interval_hours, c.dream_min_idle_hours, c.dream_batch_size) == (24.0, 2.0, 50)
+    c = resolve(tmp_path, {"RELATEDB_DREAM": "on", "RELATEDB_DREAM_INTERVAL_HOURS": "6",
+                           "RELATEDB_DREAM_MIN_IDLE_HOURS": "0", "RELATEDB_DREAM_BATCH_SIZE": "5"})
+    assert c.dream is True and (c.dream_interval_hours, c.dream_min_idle_hours, c.dream_batch_size) == (6.0, 0.0, 5)
+    for env in ({"RELATEDB_DREAM": "maybe"}, {"RELATEDB_DREAM_INTERVAL_HOURS": "0"},
+                {"RELATEDB_DREAM_MIN_IDLE_HOURS": "-1"}, {"RELATEDB_DREAM_BATCH_SIZE": "0"}):
+        with pytest.raises(ValueError, match="dream"):
+            resolve(tmp_path, env)

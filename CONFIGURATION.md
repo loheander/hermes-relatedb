@@ -27,6 +27,10 @@ memory:
     dedupe: true
     dedupe_threshold: 0.92
     mirror_builtin_memory: true
+    dream: false
+    dream_interval_hours: 24
+    dream_min_idle_hours: 2
+    dream_batch_size: 50
 ```
 
 An invalid value raises an error that names the setting, instead of silently falling back to a different store. Unknown keys in `config.yaml` are ignored.
@@ -46,6 +50,10 @@ An invalid value raises an error that names the setting, instead of silently fal
 | [`dedupe`](#dedupe) | `true` | `RELATEDB_DEDUPE` | Recall |
 | [`dedupe_threshold`](#dedupe_threshold) | `0.92` | `RELATEDB_DEDUPE_THRESHOLD` | Recall |
 | [`mirror_builtin_memory`](#mirror_builtin_memory) | `true` | `RELATEDB_MIRROR_BUILTIN_MEMORY` | Memory writes |
+| [`dream`](#dream) | `false` | `RELATEDB_DREAM` | Dream Mode |
+| [`dream_interval_hours`](#dream_interval_hours) | `24` | `RELATEDB_DREAM_INTERVAL_HOURS` | Dream Mode |
+| [`dream_min_idle_hours`](#dream_min_idle_hours) | `2` | `RELATEDB_DREAM_MIN_IDLE_HOURS` | Dream Mode |
+| [`dream_batch_size`](#dream_batch_size) | `50` | `RELATEDB_DREAM_BATCH_SIZE` | Dream Mode |
 
 ## Storage
 
@@ -135,3 +143,23 @@ memory:
 ## Dashboard
 
 The Hermes dashboard shows the same settings, defined in `config_schema.py`. A test keeps its defaults in sync with `relatedb_memory/config.py`.
+
+## Dream Mode
+
+Dream Mode consolidates captured episodes into reviewed facts and profile proposals with the Hermes plugin LLM (auxiliary task `relatedb_consolidation`). It is off by default; with `dream` false, capture and recall behave exactly as without it and nothing registers or calls a model. Each run is recorded as a `(:DreamRun)` node. `hermes relatedb-memory dream` runs it once, `--dry-run` calls the model and applies nothing (the call can incur charges), `--status` reads only. A run against a store that another run holds is refused with "store is busy". See ADR-0009.
+
+### `dream`
+
+Turns Dream Mode on. A boolean.
+
+### `dream_interval_hours`
+
+Hours between scheduled runs. A positive number. Hermes enforces its own minimum of 1.
+
+### `dream_min_idle_hours`
+
+Hours Hermes must have been idle before a scheduled run starts. A number, 0 or more.
+
+### `dream_batch_size`
+
+The most episodes one run reads, oldest first after the apply checkpoint. A positive integer. One model call is made per run, so a backlog drains over several runs.

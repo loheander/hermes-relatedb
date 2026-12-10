@@ -1,4 +1,3 @@
-@pending_55
 Feature: Dream Mode run lifecycle, opt-in and inspectability
   Dream Mode is off unless the user turns it on. When on, it runs only when
   Hermes has been idle, only when there are episodes it has not processed, and

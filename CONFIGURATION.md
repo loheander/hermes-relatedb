@@ -54,6 +54,7 @@ An invalid value raises an error that names the setting, instead of silently fal
 | [`dream_interval_hours`](#dream_interval_hours) | `24` | `RELATEDB_DREAM_INTERVAL_HOURS` | Dream Mode |
 | [`dream_min_idle_hours`](#dream_min_idle_hours) | `2` | `RELATEDB_DREAM_MIN_IDLE_HOURS` | Dream Mode |
 | [`dream_batch_size`](#dream_batch_size) | `50` | `RELATEDB_DREAM_BATCH_SIZE` | Dream Mode |
+| [`dream_fallback`](#dream_fallback) | `allow` | `RELATEDB_DREAM_FALLBACK` | Dream Mode |
 
 ## Storage
 
@@ -159,7 +160,7 @@ auxiliary:
     # fallback_chain: [{provider: ..., model: ...}]   # optional
 ```
 
-A run, a dry run and the scheduled task refuse before any model call, and record a `refused` `(:DreamRun)`, when the slot has no provider, no model, or is `auto`, or when a `custom` or `openrouter` provider has no `base_url` or credential (Hermes would otherwise answer with the chat model). `dream --status` shows the slot, the resolved provider and model and the configured `fallback_chain` without calling anything. On a timeout, rate limit or server error Hermes may still fall back to the `fallback_chain` or to the chat model; the run report warns about that, and a run answered by a fallback records the answering `provider` and `model`, `fellBack` and the `intendedModel`. `dream` also takes `--path` (store), `--limit` (episodes per batch), `--timeout` (seconds per model attempt) and `--retries` (plugin retries of a transient failure on top of the Hermes `auxiliary.transient_retries`, default 0). See ADR-0010.
+A run, a dry run and the scheduled task refuse before any model call, and record a `refused` `(:DreamRun)`, when the slot has no provider, no model, or is `auto`, or when a `custom` or `openrouter` provider has no `base_url` or credential (Hermes would otherwise answer with the chat model). `dream --status` shows the slot, the resolved provider and model and the configured `fallback_chain` without calling anything. On a timeout, rate limit or server error Hermes may still fall back to the `fallback_chain` or to the chat model, unless [`dream_fallback`](#dream_fallback) is `refuse`; the run report warns about that, and a run answered by a fallback records the answering `provider` and `model`, `fellBack` and the `intendedModel`. `dream` also takes `--path` (store), `--limit` (episodes per batch), `--timeout` (seconds per model attempt) and `--retries` (plugin retries of a transient failure on top of the Hermes `auxiliary.transient_retries`, default 0). See ADR-0010.
 
 ### `dream`
 
@@ -176,3 +177,20 @@ Hours Hermes must have been idle before a scheduled run starts. A number, 0 or m
 ### `dream_batch_size`
 
 The most episodes one run reads, oldest first after the apply checkpoint. A positive integer. One model call is made per run, so a backlog drains over several runs.
+
+### `dream_fallback`
+
+What Dream Mode does when its model fails. One of:
+
+- `allow` (default): Hermes may fall back to the slot's `fallback_chain` or to the chat model, which then receives the excerpts and may incur cost. The fallback is shown beforehand and recorded afterwards, as described above (ADR-0010).
+- `refuse`: strict route mode. The excerpts reach only the model chosen for `auxiliary.relatedb_consolidation`, or the run fails (ADR-0016).
+
+With `refuse`:
+
+- A run, a dry run and the scheduled task refuse before any model call, and record a `refused` `(:DreamRun)` with `reason` `fallback_configured`, while `auxiliary.relatedb_consolidation.fallback_chain` is not empty. Remove the chain or switch back to `allow`.
+- Hermes v1.0.0 always falls back from a failing slot model to the chat model. The plugin prevents that with a guard on the Hermes `transform_api_error_classification` hook that declines fallback for Dream calls only; every other call, including the chat loop, is untouched. Before each run a self-test asks Hermes to classify a synthetic server error inside a Dream call and requires the guard's verdict. Once Hermes offers a per-task `allow_main_fallback: false` (NousResearch/hermes-agent#40565) and the slot sets it, the plugin relies on that instead. When neither is in place (Hermes is not importable, it runs in safe-worker mode, or another plugin's hook overrides the guard), the run refuses with `reason` `no_guarantee` and a message that names the slot and the cause.
+- A failing slot model still gets the Hermes same-model retries (`auxiliary.transient_retries`) and the plugin's `--retries`. If those fail, the run fails, nothing is applied and the checkpoint does not move.
+- After the call, the plugin compares the model that answered (`result.provider`, `result.model`) and every request Hermes reported through `pre_auxiliary_call` (provider, model, base URL) with the slot. A difference discards the result, records a `failed` run with `reason` `route_violated`, and reports a possible leak. The base URL is compared only when the slot sets one.
+- `dream --status` shows `fallback_mode` and `guarantee` (`upstream_opt_out`, `guard` or `none`, with `guarantee_detail` for `none`), and `last_run.reason`.
+
+Limits: the guard relies on Hermes hook behaviour that is not a documented API, and was checked against Hermes v1.0.0 and the synchronous `complete_structured` path that Dream Mode uses. Hermes fires `pre_auxiliary_call` only for relayed calls, so a missing request record is not proof that nothing else was called.

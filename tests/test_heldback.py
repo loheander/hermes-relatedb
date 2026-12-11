@@ -121,7 +121,7 @@ def test_scope_missing_is_rejected_before_the_strict_check_and_preferences_are_u
 def test_held_text_is_never_proposed_for_user_md(strict, provider, ctx):
     _episode(provider, 1, project=None)
     _run(ctx, provider, ("project-a", "database", PG))
-    assert provider.dream_proposals() == []
+    assert [p for p in provider.dream_proposals() if p["target"] == "USER.md"] == []
     assert not (Path(provider.config.hermes_home) / "memories" / "USER.md").exists()
 
 
@@ -215,3 +215,21 @@ def test_pending_items_survive_turning_strict_off(strict, provider, ctx, monkeyp
     provider.initialize("s2", hermes_home=provider.config.hermes_home, embedder=FakeEmbedder(dim=DIM))
     assert [i["status"] for i in provider.dream_held_back()] == ["pending"]
     assert heldback.classify("a", ["a", "a"]) is None
+
+
+def test_held_back_items_are_listed_in_dream_proposals_with_the_reason(strict, provider, ctx):
+    _episode(provider, 1, project=None)
+    ctx.llm.script({"observations": [
+        {"scope": "project-a", "kind": "decision", "topic": "database", "text": PG},
+        {"scope": None, "kind": "preference", "topic": "s", "text": "Prefers concise answers"},
+    ]})
+    scoped.run_scoped_pass(ctx, provider)
+    listed = provider.dream_proposals()
+    assert {p["target"] for p in listed} == {"USER.md", None}
+    (held,) = [p for p in listed if p["target"] is None]
+    assert held["reason"] == "scope_unverified" and held["decision"] == PG and held["status"] == "pending"
+    assert held["type"] == "decision" and held["scope"] == "project-a" and PG not in held["text"]
+    assert held["id"] == provider.dream_held_back()[0]["id"]
+    provider.reject_held_back(held["id"])
+    after = {p["id"]: p["status"] for p in provider.dream_proposals()}
+    assert after[held["id"]] == "rejected"

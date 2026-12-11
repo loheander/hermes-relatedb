@@ -41,6 +41,8 @@ DEFAULT_DREAM_BATCH_SIZE = 50
 #: ``refuse``: strict route mode, the excerpts reach only the chosen model (ADR-0016).
 DREAM_FALLBACK_MODES = ("allow", "refuse")
 DEFAULT_DREAM_FALLBACK = "allow"
+#: Most Unicode characters (code points) of the maintained Dream context per scope (ADR-0013).
+DEFAULT_DREAM_CONTEXT_CHARS = 2000
 
 CONFIG_FILENAME = "config.yaml"
 PROVIDER_NAME = "relatedb-memory"
@@ -63,6 +65,8 @@ ENV_VARS = {
     "dream_min_idle_hours": "RELATEDB_DREAM_MIN_IDLE_HOURS",
     "dream_batch_size": "RELATEDB_DREAM_BATCH_SIZE",
     "dream_fallback": "RELATEDB_DREAM_FALLBACK",
+    "dream_context_chars": "RELATEDB_DREAM_CONTEXT_CHARS",
+    "project": "RELATEDB_PROJECT",
 }
 
 _TRUE = {"1", "true", "yes", "on"}
@@ -89,6 +93,9 @@ class RelateDBConfig:
     dream_min_idle_hours: float = DEFAULT_DREAM_MIN_IDLE_HOURS
     dream_batch_size: int = DEFAULT_DREAM_BATCH_SIZE
     dream_fallback: str = DEFAULT_DREAM_FALLBACK
+    dream_context_chars: int = DEFAULT_DREAM_CONTEXT_CHARS
+    #: The session scope from explicit configuration (ADR-0013); None means no project.
+    project: str | None = None
 
 
 def default_db_path(hermes_home: str | os.PathLike[str], snapshot_format: str) -> Path:
@@ -138,6 +145,16 @@ def _parse_bool(value: Any, key: str) -> bool:
     if text in _FALSE:
         return False
     raise ValueError(f"{key} must be a boolean, got {value!r}")
+
+
+def parse_scope(value: Any, key: str = "project") -> str:
+    """A scope is a short, non-empty string without ``/`` (it is a segment of ``dream/<scope>/<topic>``)."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError(f"{key} must be a text value, got {value!r}")
+    scope = str(value).strip()
+    if not scope or "/" in scope or any(ch.isspace() and ch != " " for ch in scope):
+        raise ValueError(f"{key} must be a short name without '/' or line breaks, got {value!r}")
+    return scope
 
 
 def _parse_top_k(value: Any, key: str = "prefetch_top_k") -> int:
@@ -262,6 +279,8 @@ def resolve_config(
     min_idle_raw = pick("dream_min_idle_hours")
     batch_raw = pick("dream_batch_size")
     fallback_raw = pick("dream_fallback")
+    context_raw = pick("dream_context_chars")
+    project_raw = pick("project")
     return RelateDBConfig(
         hermes_home=home,
         db_path=db_path,
@@ -305,6 +324,12 @@ def resolve_config(
             if fallback_raw is None
             else _parse_choice(fallback_raw, "dream_fallback", DREAM_FALLBACK_MODES)
         ),
+        dream_context_chars=(
+            DEFAULT_DREAM_CONTEXT_CHARS
+            if context_raw is None
+            else _parse_top_k(context_raw, "dream_context_chars")
+        ),
+        project=None if project_raw is None else parse_scope(project_raw, "project"),
     )
 
 
@@ -324,6 +349,8 @@ _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
     "dream_min_idle_hours": lambda v, k: _parse_hours(v, k),
     "dream_batch_size": lambda v, k: _parse_top_k(v, k),
     "dream_fallback": lambda v, k: _parse_choice(v, k, DREAM_FALLBACK_MODES),
+    "dream_context_chars": lambda v, k: _parse_top_k(v, k),
+    "project": lambda v, k: parse_scope(v, k),
 }
 
 

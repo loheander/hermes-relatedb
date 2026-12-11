@@ -105,6 +105,25 @@ def _spawn_worker(target: Callable[[], None], name: str) -> threading.Thread:
     return thread
 
 
+#: Decisions of Dream Mode live in the slot ``dream/<scope>/<topic>`` (ADR-0013).
+DECISION_SLOT_PREFIX = "dream/"
+
+
+def decision_slot(scope: str, topic: str) -> str:
+    return f"{DECISION_SLOT_PREFIX}{scope}/{topic}"
+
+
+def visible_in_scope(slot: str | None, scope: str | None) -> bool:
+    """Whether a fact in ``slot`` may be recalled by a session of ``scope`` (ADR-0013).
+
+    A fact outside ``dream/`` is unscoped and always visible. A decision is visible only in
+    its own scope; a session with no scope sees no decision.
+    """
+    if not slot or not slot.startswith(DECISION_SLOT_PREFIX):
+        return True
+    return scope is not None and slot.startswith(f"{DECISION_SLOT_PREFIX}{scope}/")
+
+
 def _is_retryable(exc: BaseException) -> bool:
     return getattr(exc, "retryable", False) is True
 
@@ -655,6 +674,21 @@ class RelateStore:
         """Link two open facts as a possible conflict; both stay open (ADR-0012)."""
         self.submit(conflict_op(fact_id, other_id, detected_at))
 
+    def mark_recalled(self, fact_ids: Sequence[str], at: str) -> None:
+        """Stamp ``lastRecalledAt`` on decision facts a session recalled; it orders the context budget (ADR-0013).
+
+        Not a graph change in the sense of ADR-0012: it does not advance the store revision.
+        """
+        ids = sorted(set(fact_ids))
+        if not ids:
+            return
+        self.submit(
+            lambda conn: conn.execute(
+                "MATCH (f:Fact) WHERE f.id IN $ids AND f.closedAt IS NULL SET f.lastRecalledAt = $at",
+                {"ids": ids, "at": at},
+            )
+        )
+
     def open_facts_with_slot_prefix(self, prefix: str) -> list[dict[str, str]]:
         """Return ``{slot, text}`` for open facts whose slot starts with ``prefix``."""
         rows = self.run(
@@ -713,8 +747,13 @@ class RelateStore:
         captured_share: float = DEFAULT_CAPTURED_SHARE,
         dedupe: bool = False,
         observation_share: float = DEFAULT_OBSERVATION_SHARE,
+        scope: str | None = None,
     ) -> list[dict[str, Any]]:
         """Run pre-filtered vector recall over open facts (``closedAt IS NULL``).
+
+        ``scope`` is the session's project (ADR-0013): a decision in ``dream/<scope>/...`` is
+        returned only for its own scope, and a session with no scope gets no decision. Facts
+        outside ``dream/`` are unscoped and unaffected, so a store without decisions recalls as before.
 
         Deliberate facts (``memory_write``, ``remember``) are always eligible.
         Captured facts (``turn``, ``pre_compress``) fill at most
@@ -765,8 +804,9 @@ class RelateStore:
             dim=self._embedding_dim,
             pool=pool,
         )
+        rows = [r for r in rows if visible_in_scope(r["slot"], scope)]
         if dedupe:
-            rows = self._collapse_duplicates(rows)
+            rows = [r for r in self._collapse_duplicates(rows) if visible_in_scope(r["slot"], scope)]
         captured_cap = 0 if captured_share <= 0 else max(1, int(k * captured_share))
         observation_cap = 0 if observation_share <= 0 else max(1, int(k * observation_share))
         hits: list[dict[str, Any]] = []
@@ -774,7 +814,7 @@ class RelateStore:
         captured = 0
         for row in rows:
             origin = row["origin"] or origin_for_episode_kind(row["ep_kind"])
-            if origin in OBSERVATION_ORIGINS:
+            if origin in OBSERVATION_ORIGINS and not (row["slot"] or "").startswith(DECISION_SLOT_PREFIX):
                 observations.append(self._hit(row, origin, dedupe))
                 continue
             if len(hits) >= k:
@@ -788,10 +828,10 @@ class RelateStore:
             # The user's own words outrank an assistant's reading of them at any score.
             observations.sort(key=lambda h: (h["speaker"] != "user", -h["score"], h["id"]))
             hits.extend(observations[: min(observation_cap, k - len(hits))])
-        hits = self._with_conflict_partners(hits, dedupe)
+        hits = [h for h in self._with_conflict_partners(hits, dedupe) if visible_in_scope(h["slot"], scope)]
         room = k - len(hits)
         if room > 0:
-            hits.extend(self._unconfirmed_slots(query_vector, room))
+            hits.extend(h for h in self._unconfirmed_slots(query_vector, room) if visible_in_scope(h["slot"], scope))
         return hits
 
     def _open_fact_rows(self, ids: Sequence[str]) -> list[dict[str, Any]]:
@@ -882,7 +922,8 @@ class RelateStore:
                 "kind": row["ep_kind"],
                 "text": row["ep_text"],
             },
-            "replaced": row["replaced"],
+            # A superseded decision must not reach the session; it stays readable through ``relatedb_as_of``.
+            "replaced": [] if (row["slot"] or "").startswith(DECISION_SLOT_PREFIX) else row["replaced"],
         }
         if dedupe:
             hit["seen"] = row["seen"]

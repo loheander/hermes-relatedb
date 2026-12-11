@@ -32,6 +32,8 @@ memory:
     dream_interval_hours: 24
     dream_min_idle_hours: 2
     dream_batch_size: 50
+    dream_context_chars: 2000
+    # project: project-a        # no default: a session has no project
 ```
 
 An invalid value raises an error that names the setting, instead of silently falling back to a different store. Unknown keys in `config.yaml` are ignored.
@@ -57,6 +59,8 @@ An invalid value raises an error that names the setting, instead of silently fal
 | [`dream_min_idle_hours`](#dream_min_idle_hours) | `2` | `RELATEDB_DREAM_MIN_IDLE_HOURS` | Dream Mode |
 | [`dream_batch_size`](#dream_batch_size) | `50` | `RELATEDB_DREAM_BATCH_SIZE` | Dream Mode |
 | [`dream_fallback`](#dream_fallback) | `allow` | `RELATEDB_DREAM_FALLBACK` | Dream Mode |
+| [`dream_context_chars`](#dream_context_chars) | `2000` | `RELATEDB_DREAM_CONTEXT_CHARS` | Dream Mode |
+| [`project`](#project) | none | `RELATEDB_PROJECT` | Dream Mode |
 
 ## Storage
 
@@ -204,3 +208,11 @@ With `refuse`:
 - `dream --status` shows `fallback_mode` and `guarantee` (`upstream_opt_out`, `guard` or `none`, with `guarantee_detail` for `none`), and `last_run.reason`.
 
 Limits: the guard relies on Hermes hook behaviour that is not a documented API, and was checked against Hermes v1.0.0 and the synchronous `complete_structured` path that Dream Mode uses. Hermes fires `pre_auxiliary_call` only for relayed calls, so a missing request record is not proof that nothing else was called.
+### `dream_context_chars`
+
+The most characters (Unicode code points) of the maintained Dream context per scope, as returned by the provider's `dream_context()`. A positive integer. Over budget, the entries whose newest of `validFrom` and last recall is oldest are dropped first; the facts stay in the store (ADR-0013).
+
+### `project`
+
+The project scope of this profile's sessions. A short name without `/`. Dream Mode decisions are stored in `dream/<scope>/<topic>` and recalled only in their own project; a session with no project sees no project decision, and an approved personal preference (`USER.md`) in every scope. The scope comes only from explicit configuration: the `project=` argument a caller passes to `initialize`, otherwise this setting. Hermes' `agent_workspace` is never used. A decision the model proposes with no project is rejected (`scope_missing`) and recorded in the run history. Version 1 trusts the project the model names (strict provenance is tracked in #68). A command to move a decision between scopes is a follow-up (ADR-0013).
+

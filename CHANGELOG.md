@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Scoped Dream decisions: re-reading a held-back batch that holds two decisions for one slot no longer closes the later decision; a decision an earlier read already wrote is reported `unchanged`, so the slot keeps exactly one open fact and further reads change nothing. Pattern inference is not affected (#86).
 - Stores written by relate-db before 1.6 migrate automatically. The provider already adopted the new lock markers when it opened the store at startup; the read-only paths (`status`, `verify`, `dedupe`, `cypher`, `dream --status` and `tools/migrate_embeddings.py --dry-run`) now do the same before reading, through `relatedb_memory.storage.connect_read_only`. If an older plugin version still holds the store open, they stop with a message to restart Hermes and leave the store untouched.
 
 ## [1.3.0] - 2026-11-20

@@ -479,6 +479,10 @@ def _publish(
         for d, equal in plans:
             public = {"scope": d["scope"], "kind": "decision", "topic": d["topic"], "text": d["text"]}
             key = (d["slot"], normalise_text(d["text"]))
+            if equal is None and _dream._rows(conn, "MATCH (f:Fact {id: $id}) RETURN f.id AS id", id=d["id"]):
+                # A replay of a decision an earlier read of this batch already wrote, possibly since
+                # superseded by a later decision of the same batch: writing it again would close that one.
+                equal = d["id"]
             if equal is not None or key in written:
                 applied.append({**public, "fact_id": equal or d["id"], "result": "unchanged"})
                 continue

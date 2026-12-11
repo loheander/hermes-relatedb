@@ -212,3 +212,34 @@ def test_decision_over_an_explicit_correction_is_rejected(provider, ctx):
     assert [r["reason"] for r in out["rejected"]] == ["contradicts_explicit_correction"]
     open_texts = provider.store.run("MATCH (f:Fact) WHERE f.slot = 'dream/a/db' AND f.closedAt IS NULL RETURN f.text AS t")
     assert open_texts == [{"t": "Billing uses Oracle"}]
+
+
+def test_rereading_a_held_back_batch_with_two_decisions_for_one_slot_keeps_the_later_open(provider, ctx):
+    _episode(provider, 1, at="2026-03-05T08:00:00Z")
+    ctx.llm.script({"observations": [
+        {"scope": "a", "kind": "decision", "topic": "db", "text": "Use MySQL"},
+        {"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"},
+        {"scope": "a", "kind": "decision", "topic": "cache", "text": "Use Redis"},
+    ]})
+    real = ctx.llm.complete_structured
+
+    def concurrent_write(**kwargs):
+        # a write to the cache slot after the pass read the revision makes that decision stale
+        _decide(provider, "a", "cache", "Use Memcached", at="2026-03-04T08:00:00Z", fid="f-concurrent")
+        return real(**kwargs)
+
+    ctx.llm.complete_structured = concurrent_write
+    first = scoped.run_scoped_pass(ctx, provider)
+    assert "stale_revision" in [r["reason"] for r in first["rejected"]]
+    ctx.llm.complete_structured = real
+
+    open_db = "MATCH (f:Fact) WHERE f.slot = 'dream/a/db' AND f.closedAt IS NULL RETURN f.text AS t"
+    assert provider.store.run(open_db) == [{"t": "Use PG"}]
+    for _ in range(3):
+        ctx.llm.script({"observations": [
+            {"scope": "a", "kind": "decision", "topic": "db", "text": "Use MySQL"},
+            {"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"},
+        ]})
+        scoped.run_scoped_pass(ctx, provider)
+        assert provider.store.run(open_db) == [{"t": "Use PG"}]
+        assert provider.store.run("MATCH (f:Fact) WHERE f.slot = 'dream/a/db' RETURN count(f) AS c") == [{"c": 2}]

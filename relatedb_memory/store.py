@@ -39,6 +39,7 @@ DEFAULT_PATTERN_SHARE = 0.15
 NO_CONFIRMED_DECISION = "No confirmed decision"
 RECALL_POOL_FACTOR = 10
 RECALL_POOL_MIN = 64
+RECALL_POOL_GROWTH = 4
 
 EPISODE_KINDS: frozenset[str] = frozenset(
     {"message", "tool_call", "memory_write", "delegation", "pre_compress"}
@@ -961,25 +962,7 @@ class RelateStore:
         vec = format_vector(query_vector, expected_dim=self._embedding_dim)
         # Over-fetch so deliberate facts are not crowded out of the candidate pool.
         pool = k if captured_share >= 1 and observation_share <= 0 else max(k * RECALL_POOL_FACTOR, RECALL_POOL_MIN)
-        rows = self.run(
-            "MATCH (f:Fact) "
-            "SEARCH f IN (VECTOR INDEX fact_embedding FOR vector($q, $dim, FLOAT32) "
-            "WHERE f.closedAt IS NULL LIMIT $pool) SCORE AS score "
-            "MATCH (f)-[:FROM]->(ep:Episode) "
-            "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
-            "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
-            "round(score, 4) AS score, "
-            "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
-            "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
-            "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
-            "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts, "
-            "COLLECT { MATCH (f)-[:DUPLICATE_OF]->(c:Fact) WHERE c.closedAt IS NULL RETURN c.id } AS canon "
-            "ORDER BY score DESC",
-            q=vec,
-            dim=self._embedding_dim,
-            pool=pool,
-        )
-        rows = [r for r in rows if visible_in_scope(r["slot"], scope)]
+        rows = self._scoped_candidates(vec, pool, scope)
         if dedupe:
             rows = [r for r in self._collapse_duplicates(rows) if visible_in_scope(r["slot"], scope)]
         captured_cap = 0 if captured_share <= 0 else max(1, int(k * captured_share))
@@ -1016,6 +999,39 @@ class RelateStore:
         if room > 0:
             hits.extend(h for h in self._unconfirmed_slots(query_vector, room) if visible_in_scope(h["slot"], scope))
         return hits
+
+    def _scoped_candidates(self, vec: str, pool: int, scope: str | None) -> list[dict[str, Any]]:
+        """Vector candidates visible in ``scope``, at least ``pool`` of them while the index holds that many.
+
+        The vector index pre-filter takes only exact or range predicates, so the scope rule cannot go
+        into it. Instead the search limit grows until ``pool`` facts visible in ``scope`` are found or the
+        index is exhausted, so facts of other scopes never crowd the session's own out of the pool
+        (ADR-0013, ADR-0014). A store without decisions or patterns needs one search, as before.
+        """
+        limit = pool
+        while True:
+            rows = self.run(
+                "MATCH (f:Fact) "
+                "SEARCH f IN (VECTOR INDEX fact_embedding FOR vector($q, $dim, FLOAT32) "
+                "WHERE f.closedAt IS NULL LIMIT $pool) SCORE AS score "
+                "MATCH (f)-[:FROM]->(ep:Episode) "
+                "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
+                "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
+                "round(score, 4) AS score, "
+                "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
+                "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
+                "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
+                "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts, "
+                "COLLECT { MATCH (f)-[:DUPLICATE_OF]->(c:Fact) WHERE c.closedAt IS NULL RETURN c.id } AS canon "
+                "ORDER BY score DESC",
+                q=vec,
+                dim=self._embedding_dim,
+                pool=limit,
+            )
+            visible = [r for r in rows if visible_in_scope(r["slot"], scope)]
+            if len(visible) >= pool or len(rows) < limit:
+                return visible
+            limit *= RECALL_POOL_GROWTH
 
     def _open_fact_rows(self, ids: Sequence[str]) -> list[dict[str, Any]]:
         return self.run(

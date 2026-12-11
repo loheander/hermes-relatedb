@@ -109,6 +109,52 @@ def test_recall_hides_other_scopes_and_unscoped_sees_no_decision(provider):
     assert texts(None) == set()
 
 
+def test_other_scope_decisions_beyond_the_pool_do_not_crowd_out_the_sessions_own(provider):
+    """ADR-0013: the scope filter runs before the pool size cap, not after it."""
+    from relatedb_memory.store import RECALL_POOL_FACTOR, RECALL_POOL_MIN
+
+    k = 8
+    pool = max(k * RECALL_POOL_FACTOR, RECALL_POOL_MIN)
+    query = "Which database does billing use?"
+    for i in range(pool + 10):
+        _decide(provider, "b", f"db{i}", query, fid=f"other-{i}")  # every one ties the query exactly
+    _decide(provider, "a", "db", "Billing uses PostgreSQL 16")
+    vec = provider.embedder.embed_one(query)
+    assert {h["text"] for h in provider.store.vector_recall(vec, k=k, scope="a")} == {"Billing uses PostgreSQL 16"}
+    assert {h["text"] for h in provider.store.vector_recall(vec, k=k, scope="a", dedupe=True)} == {
+        "Billing uses PostgreSQL 16"
+    }
+
+
+def test_other_scope_patterns_beyond_the_pool_do_not_crowd_out_own_or_personal_patterns(provider):
+    from relatedb_memory.store import PATTERN_KIND, RECALL_POOL_FACTOR, RECALL_POOL_MIN, pattern_slot
+
+    k = 8
+    pool = max(k * RECALL_POOL_FACTOR, RECALL_POOL_MIN)
+    query = "How does this team migrate?"
+    emb = provider.embedder
+
+    def _pattern(fid, slot, text):
+        provider.store.record_episode(episode_id=f"ep-{fid}", session="s", kind="message", at=T0, text=text)
+        provider.store.record_fact(
+            fact_id=fid, text=text, slot=slot, valid_from=T0, recorded_at=T0, episode_id=f"ep-{fid}",
+            embedding=emb.embed_one(text), origin="dream",
+        )
+        provider.store.submit(provider.store.pattern_update_op(pattern_id=fid, support=3, kind=PATTERN_KIND))
+
+    for i in range(pool + 10):
+        _pattern(f"other-{i}", pattern_slot("b", f"t{i}"), query)
+    _pattern("own", pattern_slot("a", "mig"), "Migrations in a run in two steps")
+    _pattern("personal", pattern_slot(None, "style"), "Prefers small steps")
+    vec = emb.embed_one(query)
+    both = {"Migrations in a run in two steps", "Prefers small steps"}
+    texts = {h["text"] for h in provider.store.vector_recall(vec, k=k, scope="a", pattern_share=0.5)}
+    assert texts == both
+    assert {h["text"] for h in provider.store.vector_recall(vec, k=k, scope="c", pattern_share=0.5)} == {
+        "Prefers small steps"
+    }
+
+
 def test_superseded_decision_has_no_replaces_annotation(provider):
     _decide(provider, "a", "db", "Billing uses MySQL", at="2026-03-01T10:00:00Z")
     _decide(provider, "a", "db", "Billing uses PostgreSQL 16", at="2026-03-08T10:00:00Z")

@@ -1027,32 +1027,46 @@ class RelateStore:
         The vector index pre-filter takes only exact or range predicates, so the scope rule cannot go
         into it. Instead the search limit grows until ``pool`` facts visible in ``scope`` are found or the
         index is exhausted, so facts of other scopes never crowd the session's own out of the pool
-        (ADR-0013, ADR-0014). A store without decisions or patterns needs one search, as before.
+        (ADR-0013, ADR-0014). The widening searches fetch only id, slot and score; the heavy columns
+        (text, episode, edges) are read once, for the surviving ids. A store without decisions or patterns
+        needs one search, as before. The exhaustion check counts index hits, so it does not depend on a
+        fact having a FROM edge.
         """
         limit = pool
         while True:
-            rows = self.run(
+            light = self.run(
                 "MATCH (f:Fact) "
                 "SEARCH f IN (VECTOR INDEX fact_embedding FOR vector($q, $dim, FLOAT32) "
                 "WHERE f.closedAt IS NULL LIMIT $pool) SCORE AS score "
-                "MATCH (f)-[:FROM]->(ep:Episode) "
-                "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
-                "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
-                "round(score, 4) AS score, "
-                "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
-                "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
-                "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
-                "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts, "
-                "COLLECT { MATCH (f)-[:DUPLICATE_OF]->(c:Fact) WHERE c.closedAt IS NULL RETURN c.id } AS canon "
+                "RETURN f.id AS id, f.slot AS slot, round(score, 4) AS score "
                 "ORDER BY score DESC",
                 q=vec,
                 dim=self._embedding_dim,
                 pool=limit,
             )
-            visible = [r for r in rows if visible_in_scope(r["slot"], scope)]
-            if len(visible) >= pool or len(rows) < limit:
-                return visible
+            visible = [r for r in light if visible_in_scope(r["slot"], scope)]
+            if len(visible) >= pool or len(light) < limit:
+                break
             limit *= RECALL_POOL_GROWTH
+        if not visible:
+            return []
+        scores = {r["id"]: r["score"] for r in visible}
+        rows = self.run(
+            "MATCH (f:Fact) WHERE f.id IN $ids "
+            "MATCH (f)-[:FROM]->(ep:Episode) "
+            "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
+            "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
+            "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
+            "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
+            "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
+            "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts, "
+            "COLLECT { MATCH (f)-[:DUPLICATE_OF]->(c:Fact) WHERE c.closedAt IS NULL RETURN c.id } AS canon",
+            ids=list(scores),
+        )
+        order = {fid: i for i, fid in enumerate(scores)}
+        out = [{**r, "score": scores[r["id"]]} for r in rows]
+        out.sort(key=lambda r: order[r["id"]])
+        return out
 
     def _open_fact_rows(self, ids: Sequence[str]) -> list[dict[str, Any]]:
         return self.run(

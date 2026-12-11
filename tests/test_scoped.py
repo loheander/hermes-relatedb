@@ -126,6 +126,82 @@ def test_other_scope_decisions_beyond_the_pool_do_not_crowd_out_the_sessions_own
     }
 
 
+def _count_searches(provider, monkeypatch):
+    """Record the LIMIT of every vector search the store runs."""
+    limits = []
+    real = provider.store.run
+
+    def spy(query, **params):
+        if "VECTOR INDEX" in query:
+            limits.append(params["pool"])
+        return real(query, **params)
+
+    monkeypatch.setattr(provider.store, "run", spy)
+    return limits
+
+
+def test_widening_runs_several_rounds_for_scope_none_and_stays_bounded(provider, monkeypatch):
+    from relatedb_memory.store import RECALL_POOL_FACTOR, RECALL_POOL_GROWTH, RECALL_POOL_MIN
+
+    k = 8
+    pool = max(k * RECALL_POOL_FACTOR, RECALL_POOL_MIN)
+    query = "Which database does billing use?"
+    n = pool * RECALL_POOL_GROWTH**2 + 5
+    for i in range(n):
+        _decide(provider, "b", f"db{i}", query, fid=f"other-{i}")
+    vec = provider.embedder.embed_one(query)
+    limits = _count_searches(provider, monkeypatch)
+    hits = provider.store.vector_recall(vec, k=k, scope=None)
+    assert hits == []  # scope=None sees no decision, so the index is walked to exhaustion
+    assert len(limits) >= 3
+    assert limits == [pool * RECALL_POOL_GROWTH**i for i in range(len(limits))]
+    assert limits[-1] < n * RECALL_POOL_GROWTH  # growth stops once the index is exhausted
+
+
+def test_exhausted_index_with_fewer_visible_facts_than_the_pool(provider, monkeypatch):
+    for i in range(3):
+        _decide(provider, "b", f"x{i}", "other scope text", fid=f"o-{i}")
+    _decide(provider, "a", "db", "Billing uses PostgreSQL 16")
+    vec = provider.embedder.embed_one("Billing uses PostgreSQL 16")
+    limits = _count_searches(provider, monkeypatch)
+    hits = provider.store.vector_recall(vec, k=8, scope="a")
+    assert {h["text"] for h in hits} == {"Billing uses PostgreSQL 16"}
+    assert limits == [80]  # k=8 -> pool 80; index smaller than the pool: one search, no widening
+
+
+def test_common_case_is_one_search_and_heavy_rows_fetched_once(provider, monkeypatch):
+    for i in range(5):
+        _decide(provider, "a", f"t{i}", f"Billing fact {i}")
+    vec = provider.embedder.embed_one("Billing fact 1")
+    heavy = []
+    real = provider.store.run
+
+    def spy(query, **params):
+        if "ep.text" in query:
+            heavy.append(len(params["ids"]))
+        return real(query, **params)
+
+    monkeypatch.setattr(provider.store, "run", spy)
+    limits = _count_searches(provider, monkeypatch)
+    hits = provider.store.vector_recall(vec, k=8, scope="a")
+    assert len(hits) == 5 and len(limits) == 1
+    assert heavy == [5]
+
+
+def test_dedupe_pulls_a_canonical_fact_and_keeps_scope(provider):
+    emb = provider.embedder
+    text = "Billing uses PostgreSQL 16"
+    _decide(provider, "a", "db", text, fid="dup")
+    _decide(provider, None, "db", text, fid="canon")  # canonical lives outside scope "a"
+    provider.store.run("MATCH (d:Fact {id:'dup'}), (c:Fact {id:'canon'}) CREATE (d)-[:DUPLICATE_OF]->(c)")
+    vec = emb.embed_one(text)
+    for scope in ("a", "z"):
+        hits = provider.store.vector_recall(vec, k=8, scope=scope, dedupe=True)
+        assert all(visible_in_scope(h["slot"], scope) for h in hits)
+    # In scope "a" the duplicate collapses onto the canonical fact only when that fact is visible there.
+    assert {h["id"] for h in provider.store.vector_recall(vec, k=8, scope="a", dedupe=True)} <= {"dup", "canon"}
+
+
 def test_other_scope_patterns_beyond_the_pool_do_not_crowd_out_own_or_personal_patterns(provider):
     from relatedb_memory.store import PATTERN_KIND, RECALL_POOL_FACTOR, RECALL_POOL_MIN, pattern_slot
 

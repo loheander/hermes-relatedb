@@ -1,10 +1,10 @@
-.PHONY: test sync install deps check-deps index-specs
+.PHONY: test sync install copy deps check-deps index-specs
 
 PLUGIN_NAME := relatedb-memory
-# The plugin's runtime dependencies, as in pyproject.toml. Hermes runs the plugin in its own venv.
+# The plugin's runtime dependencies, as in pyproject.toml (used only with HERMES_PYTHON).
 PLUGIN_DEPS := 'pyyaml>=6.0.1,<7' 'relate-db>=1.6.0,<2' 'fastembed>=0.4.0,<1'
-# Python of the Hermes venv; override with HERMES_PYTHON=/path/to/python.
-HERMES_PYTHON ?= $(or $(HERMES_HOME),$(HOME)/.hermes)/hermes-agent/venv/bin/python
+# Hermes CLI. Set HERMES_PYTHON=/path/to/python to install into one specific interpreter instead.
+HERMES ?= hermes
 
 PLUGIN_FILES := plugin.yaml __init__.py config_schema.py cli.py README.md relatedb_memory skills
 
@@ -14,7 +14,9 @@ test:
 sync:
 	uv sync
 
-install: deps
+install: copy deps
+
+copy:
 	@root="$${HERMES_HOME:-$$HOME/.hermes}"; \
 	installed=0; \
 	for profile in "$$root" "$$root"/profiles/*; do \
@@ -30,26 +32,37 @@ install: deps
 		exit 1; \
 	fi
 
-# Install the dependencies into the Hermes venv, or print the exact command when that venv is not found.
+# Install the dependencies. Hermes resolves a plugin's python_dependencies into its own managed
+# environment when the plugin is enabled, so `hermes plugins enable` is the install step; it runs
+# after the plugin files are copied. A running gateway keeps its old environment until
+# `hermes gateway restart`. With HERMES_PYTHON set, install into that interpreter instead.
 # Skip with INSTALL_DEPS=0. Never fails the plugin copy.
 deps:
 	@if [ "$(INSTALL_DEPS)" = "0" ]; then echo "Skipping dependency install (INSTALL_DEPS=0)"; exit 0; fi; \
-	py="$(HERMES_PYTHON)"; deps="$(PLUGIN_DEPS)"; \
-	if [ -x "$$py" ]; then \
-		if command -v uv >/dev/null 2>&1; then cmd="uv pip install --python $$py $$deps"; \
-		else cmd="$$py -m pip install $$deps"; fi; \
-		echo "Installing plugin dependencies into the Hermes venv: $$cmd"; \
+	deps="$(PLUGIN_DEPS)"; \
+	if [ -n "$(HERMES_PYTHON)" ]; then \
+		if command -v uv >/dev/null 2>&1; then cmd="uv pip install --python $(HERMES_PYTHON) $$deps"; \
+		else cmd="$(HERMES_PYTHON) -m pip install $$deps"; fi; \
+		echo "Installing plugin dependencies into $(HERMES_PYTHON): $$cmd"; \
 		if ! sh -c "$$cmd"; then echo "Dependency install failed; run it yourself: $$cmd" >&2; fi; \
+	elif command -v $(HERMES) >/dev/null 2>&1; then \
+		echo "Resolving plugin dependencies through Hermes: $(HERMES) plugins enable $(PLUGIN_NAME)"; \
+		if ! $(HERMES) plugins enable $(PLUGIN_NAME); then \
+			echo "Dependency install failed; run '$(HERMES) plugins enable $(PLUGIN_NAME)' yourself, then '$(HERMES) pm repair' if it still fails." >&2; \
+		fi; \
 	else \
-		echo "Hermes venv Python not found at $$py." >&2; \
-		echo "Install the dependencies into the environment that runs Hermes, for example:" >&2; \
-		echo "  uv pip install --python /path/to/hermes/venv/bin/python $$deps" >&2; \
-		echo "or set HERMES_PYTHON=/path/to/python and run make deps." >&2; \
+		echo "The hermes command was not found." >&2; \
+		echo "Run 'hermes plugins enable $(PLUGIN_NAME)' where Hermes is installed, or set HERMES_PYTHON=/path/to/python and run make deps." >&2; \
 	fi
 
-# Check that the Hermes venv can import the dependencies (exit 1 when one is missing).
+# Check that the dependencies resolve (exit 1 when not): an import check with HERMES_PYTHON, else the Hermes plugin doctor.
 check-deps:
-	@"$(HERMES_PYTHON)" -c "import yaml, relate, fastembed; print('relatedb-memory dependencies present')"
+	@if [ -n "$(HERMES_PYTHON)" ]; then \
+		"$(HERMES_PYTHON)" -c "import yaml, relate, fastembed; print('relatedb-memory dependencies present')"; \
+	else \
+		out=$$($(HERMES) plugins doctor 2>&1); echo "$$out"; \
+		if echo "$$out" | grep -q "Unsatisfied Python requirements"; then exit 1; fi; \
+	fi
 
 # Build docs/context-graph/ (gitignored, ADR-0015) from docs/adr/, specs/ and the package modules.
 index-specs:

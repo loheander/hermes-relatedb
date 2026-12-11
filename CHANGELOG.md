@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `make install` installs the dependencies the way Hermes does: it copies the plugin, then runs `hermes plugins enable relatedb-memory`, which resolves them into Hermes's managed environment. It used to install into `~/.hermes/hermes-agent/venv`, which Hermes v1.0.0 no longer uses to run plugins. `HERMES_PYTHON` still installs into a chosen interpreter, and `make check-deps` now reads `hermes plugins doctor`. Restart a running gateway afterwards.
 - Raised the `relate-db` floor from 1.0.1 to 1.6.0 (`plugin.yaml`, `pyproject.toml`, `make deps`). Opening a store with 1.6 upgrades its lock markers in place, after which relate-db 1.0.x cannot read it ("ambiguous legacy storage role"), so an older relate-db in the Hermes environment could no longer open a store that 1.6 had touched.
 
 ### Fixed

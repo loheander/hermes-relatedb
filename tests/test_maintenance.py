@@ -1,0 +1,256 @@
+"""The scheduled maintenance task (ADR-0017, #88)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+from relatedb_memory import config as cfg
+from relatedb_memory import dream, maintenance
+from relatedb_memory.embedder import FakeEmbedder
+from relatedb_memory.provider import RelateDBMemoryProvider
+
+DIM = 4
+T0 = "2026-03-01T10:00:00Z"
+TASK = "relatedb-dream-maintenance"
+
+
+def _make_provider(home, monkeypatch, **env):
+    monkeypatch.setenv("RELATEDB_DREAM", "1")
+    for key, value in env.items():
+        monkeypatch.setenv(f"RELATEDB_DREAM_MAINTENANCE_{key.upper()}", value)
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(home), embedder=FakeEmbedder(dim=DIM))
+    return p
+
+
+@pytest.fixture
+def provider(tmp_path, monkeypatch):
+    p = _make_provider(tmp_path, monkeypatch)
+    yield p
+    p.shutdown()
+
+
+def _new_ctx():
+    sys.path.insert(0, str(Path(__file__).parent / "e2e"))
+    from dream_support import FakePluginContext
+
+    fake = FakePluginContext()
+    fake.host_config["auxiliary"]["relatedb_consolidation"] = {"provider": "dream-cloud", "model": "dream-small"}
+    return fake
+
+
+@pytest.fixture
+def ctx():
+    return _new_ctx()
+
+
+ANSWER = {
+    "proposals": [
+        {"kind": "correction", "text": "Uses neovim", "source_episodes": ["ep-1"], "corrects": ["f0"], "certainty": "clear"},
+        {"kind": "profile", "text": "Prefers short answers", "source_episodes": ["ep-1"]},
+    ]
+}
+
+
+def _seed(provider):
+    store = provider.store
+    store.record_episode(episode_id="ep-1", session="s", kind="message", at=T0, text="I switched to neovim")
+    store.record_fact(
+        fact_id="f0", text="Uses vim", slot="prefs/editor", valid_from=T0, recorded_at=T0, episode_id="ep-1",
+        embedding=provider.embedder.embed_one("Uses vim"),
+    )
+
+
+def _open_facts(provider):
+    rows = provider.store.run("MATCH (f:Fact) WHERE f.validTo IS NULL RETURN f.text AS text, f.slot AS slot ORDER BY f.text")
+    return [(r["text"], r["slot"]) for r in rows]
+
+
+def _profiles(provider):
+    return [r["t"] for r in provider.store.run("MATCH (p:ProfileProposal) RETURN p.text AS t")]
+
+
+# -- configuration and registration ---------------------------------------------
+
+
+def test_switches_default_on_and_come_from_env(tmp_path):
+    c = cfg.resolve_config(tmp_path, env_get={}.get)
+    assert (c.dream_maintenance_observations, c.dream_maintenance_corrections, c.dream_maintenance_apply) == (True, True, True)
+    c = cfg.resolve_config(tmp_path, env_get={"RELATEDB_DREAM_MAINTENANCE_APPLY": "off"}.get)
+    assert c.dream_maintenance_apply is False and c.dream_maintenance_corrections is True
+
+
+def test_apply_without_corrections_is_rejected_at_load_time(tmp_path):
+    with pytest.raises(ValueError, match="dream_maintenance_apply requires dream_maintenance_corrections"):
+        cfg.resolve_config(tmp_path, env_get={"RELATEDB_DREAM_MAINTENANCE_CORRECTIONS": "0"}.get)
+    with pytest.raises(ValueError, match="requires"):
+        cfg.write_yaml_section(tmp_path, {"dream_maintenance_corrections": False})
+    cfg.write_yaml_section(tmp_path, {"dream_maintenance_corrections": False, "dream_maintenance_apply": False})
+    assert cfg.resolve_config(tmp_path, env_get={}.get).dream_maintenance_corrections is False
+
+
+@pytest.mark.parametrize(
+    "env, registered",
+    [
+        ({}, True),
+        ({"observations": "0"}, True),
+        ({"apply": "0", "corrections": "0"}, True),
+        ({"observations": "0", "apply": "0", "corrections": "0"}, False),
+    ],
+)
+def test_task_is_registered_when_dream_is_on_and_a_switch_is_on(tmp_path, monkeypatch, ctx, env, registered):
+    p = _make_provider(tmp_path, monkeypatch, **env)
+    try:
+        dream.register(ctx, p)
+        assert (TASK in ctx.idle_tasks) is registered
+        assert "relatedb-dream" in ctx.idle_tasks, "the ADR-0013 task is unchanged"
+    finally:
+        p.shutdown()
+
+
+def test_task_is_not_registered_with_dream_off(tmp_path, monkeypatch, ctx):
+    p = _make_provider(tmp_path, monkeypatch)
+    monkeypatch.setenv("RELATEDB_DREAM", "0")
+    p.initialize("s2", hermes_home=str(tmp_path), embedder=p.embedder)
+    dream.register(ctx, p)
+    assert ctx.idle_tasks == {}
+    p.shutdown()
+
+
+# -- the pass --------------------------------------------------------------------
+
+
+def test_idle_task_applies_a_correction_and_records_a_maintenance_run(provider, ctx):
+    _seed(provider)
+    dream.register(ctx, provider)
+    ctx.llm.script(ANSWER)
+    assert ctx.fire_idle_task(TASK).startswith("completed")
+    assert _open_facts(provider) == [("Uses neovim", "prefs/editor")]
+    assert _profiles(provider) == ["Prefers short answers"]
+    (run,) = provider.store.run("MATCH (r:DreamRun) RETURN r.mode AS mode, r.outcome AS outcome")
+    assert run == {"mode": "maintenance", "outcome": "completed"}
+
+
+def test_a_stale_correction_is_not_applied(provider, ctx):
+    _seed(provider)
+    real = dream._call_model
+
+    def meddle(*args, **kwargs):
+        out = real(*args, **kwargs)
+        provider.store.record_fact(  # a change after the run read the store
+            fact_id="f1", text="Uses emacs", slot="prefs/editor", valid_from=T0, recorded_at=T0,
+            episode_id="ep-1", embedding=provider.embedder.embed_one("Uses emacs"),
+        )
+        return out
+
+    ctx.llm.script(ANSWER)
+    from unittest import mock
+
+    with mock.patch.object(dream, "_call_model", meddle):
+        out = maintenance.run_maintenance_pass(ctx, provider)
+    assert out["applied"] == 0 and out["rejected"] >= 1
+    assert ("Uses neovim", "prefs/editor") not in _open_facts(provider)
+
+
+def test_apply_off_records_proposals_but_changes_nothing(tmp_path, monkeypatch, ctx):
+    p = _make_provider(tmp_path, monkeypatch, apply="0")
+    try:
+        _seed(p)
+        ctx.llm.script(ANSWER)
+        out = maintenance.run_maintenance_pass(ctx, p)
+        assert out["outcome"] == "completed" and out["applied"] == 0
+        assert _open_facts(p) == [("Uses vim", "prefs/editor")]
+        assert _profiles(p) == []
+        (run,) = p.store.run("MATCH (r:DreamRun) RETURN r.dryRun AS dry, r.proposals AS n")
+        assert run["dry"] is True and "Uses neovim" in run["n"]
+    finally:
+        p.shutdown()
+
+
+def test_corrections_off_makes_no_model_call(tmp_path, monkeypatch, ctx):
+    p = _make_provider(tmp_path, monkeypatch, corrections="0", apply="0")
+    try:
+        _seed(p)
+        out = maintenance.run_maintenance_pass(ctx, p)
+        assert ctx.llm.calls == []
+        assert [s["status"] for s in out["steps"]] == ["pending", "skipped"]
+        assert out["outcome"] == "skipped"
+    finally:
+        p.shutdown()
+
+
+def test_a_failed_observation_step_is_recorded_and_the_later_steps_run(provider, ctx):
+    _seed(provider)
+    ctx.llm.script(ANSWER)
+
+    def boom(_ctx, _provider):
+        raise RuntimeError("derivation broke")
+
+    out = maintenance.run_maintenance_pass(ctx, provider, observations=boom)
+    observations, proposals = out["steps"]
+    assert observations["status"] == "failed" and "derivation broke" in observations["reason"]
+    assert proposals["status"] == "completed" and proposals["observations_stale"] is True
+    assert out["outcome"] == "failed"
+    assert _open_facts(provider) == [("Uses neovim", "prefs/editor")]
+    failed = provider.store.run(
+        "MATCH (r:DreamRun) WHERE r.outcome = 'failed' RETURN r.step AS step, r.observationsStale AS stale, r.failures AS f"
+    )
+    assert len(failed) == 1 and failed[0]["step"] == "observations" and failed[0]["stale"] is True
+
+
+def test_the_observation_step_is_a_seam_that_a_later_step_can_replace(provider, ctx):
+    _seed(provider)
+    ctx.llm.script(ANSWER)
+    seen = []
+
+    def derive(_ctx, _provider):
+        seen.append("derived")
+        return {"step": "observations", "status": "completed"}
+
+    out = maintenance.run_maintenance_pass(ctx, provider, observations=derive)
+    assert seen == ["derived"] and out["steps"][0]["status"] == "completed"
+
+
+def test_route_refusal_applies_to_the_maintenance_task(provider):
+    ctx = _new_ctx()
+    ctx.host_config["auxiliary"].pop("relatedb_consolidation")  # unset slot: the chat model would answer
+    _seed(provider)
+    out = maintenance.run_maintenance_pass(ctx, provider)
+    assert out["outcome"] == "refused" and ctx.llm.calls == []
+    assert _open_facts(provider) == [("Uses vim", "prefs/editor")]
+
+
+def test_rollback_reverts_what_a_maintenance_run_applied(provider, ctx):
+    _seed(provider)
+    ctx.llm.script(ANSWER)
+    out = maintenance.run_maintenance_pass(ctx, provider)
+    dream.rollback_run(provider.store, out["run_id"])
+    assert ("Uses neovim", "prefs/editor") not in _open_facts(provider)
+
+
+# -- the scheduled path and the manual command agree ------------------------------
+
+
+def test_scheduled_maintenance_and_manual_dream_agree_on_a_shared_fixture(tmp_path, monkeypatch):
+    results = {}
+    for name in ("manual", "scheduled"):
+        p = _make_provider(tmp_path / name, monkeypatch)
+        ctx = _new_ctx()
+        try:
+            _seed(p)
+            ctx.llm.script(ANSWER)
+            if name == "manual":
+                dream.run_dream(ctx, mode="manual", embedder=p.embedder, store=p.store)
+            else:
+                dream.register(ctx, p)
+                assert ctx.fire_idle_task(TASK).startswith("completed")
+            (run,) = p.store.run("MATCH (r:DreamRun) RETURN r.applied AS applied, r.proposals AS proposals, r.rejected AS rejected")
+            results[name] = (_open_facts(p), _profiles(p), run["proposals"], run["rejected"],
+                             [a["result"] for a in __import__("json").loads(run["applied"])])
+        finally:
+            p.shutdown()
+    assert results["manual"] == results["scheduled"]
+    assert results["manual"][0] == [("Uses neovim", "prefs/editor")]

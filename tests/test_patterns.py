@@ -89,7 +89,7 @@ def test_pattern_settings_defaults_env_and_validation(tmp_path):
 
 @pytest.mark.parametrize(
     "dream_on, patterns_on, expected",
-    [(True, True, {"relatedb-dream", "relatedb-dream-patterns"}), (True, False, {"relatedb-dream"}), (False, True, set())],
+    [(True, True, {"relatedb-dream", "relatedb-dream-patterns", "relatedb-dream-maintenance"}), (True, False, {"relatedb-dream", "relatedb-dream-maintenance"}), (False, True, set())],
 )
 def test_pattern_task_is_registered_only_when_both_are_on(provider, ctx, monkeypatch, dream_on, patterns_on, expected):
     monkeypatch.setenv("RELATEDB_DREAM", "1" if dream_on else "0")

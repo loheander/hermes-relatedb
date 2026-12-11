@@ -289,3 +289,75 @@ def test_rereading_a_held_back_batch_with_two_decisions_for_one_slot_keeps_the_l
         scoped.run_scoped_pass(ctx, provider)
         assert provider.store.run(open_db) == [{"t": "Use PG"}]
         assert provider.store.run("MATCH (f:Fact) WHERE f.slot = 'dream/a/db' RETURN count(f) AS c") == [{"c": 2}]
+
+
+# -- USER.md read-modify-write (#87) ---------------------------------------------
+
+
+def _foreign_writer(tmp_path, monkeypatch, *, times):
+    """Make Hermes' own writer (no lock) append an entry between our read and our replace."""
+    path = scoped.user_md_path(tmp_path)
+    real = scoped.tempfile.mkstemp
+    calls = {"n": 0}
+
+    def mkstemp(*args, **kwargs):
+        if calls["n"] < times:
+            calls["n"] += 1
+            existing = path.read_text(encoding="utf-8") if path.exists() else ""
+            path.write_text(f"{existing.rstrip()}\n§\nHermes entry {calls['n']}\n".lstrip("\n§\n"), encoding="utf-8")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(scoped.tempfile, "mkstemp", mkstemp)
+
+
+def test_append_user_md_keeps_a_concurrent_write(tmp_path, monkeypatch):
+    scoped.append_user_md(tmp_path, "Name: Lo")
+    _foreign_writer(tmp_path, monkeypatch, times=1)
+    assert scoped.append_user_md(tmp_path, "Likes tea") is True
+    entries = scoped.user_md_entries(tmp_path)
+    assert "Hermes entry 1" in entries and "Likes tea" in entries and "Name: Lo" in entries
+
+
+def test_append_user_md_fails_clearly_after_one_retry(tmp_path, monkeypatch):
+    scoped.append_user_md(tmp_path, "Name: Lo")
+    _foreign_writer(tmp_path, monkeypatch, times=5)
+    with pytest.raises(scoped.UserMdConflict, match="USER.md changed"):
+        scoped.append_user_md(tmp_path, "Likes tea")
+    entries = scoped.user_md_entries(tmp_path)
+    assert "Likes tea" not in entries and "Hermes entry 1" in entries and "Hermes entry 2" in entries
+
+
+def test_approval_leaves_proposal_pending_when_user_md_keeps_changing(provider, tmp_path, monkeypatch):
+    provider.store.submit(
+        lambda conn: conn.execute(
+            "MERGE (p:ProfileProposal {id: 'up-2'}) SET p.text = 'Likes tea', p.status = 'pending', "
+            "p.target = 'USER.md', p.createdAt = '2026-03-01T10:00:00Z'"
+        )
+    )
+    _foreign_writer(tmp_path, monkeypatch, times=5)
+    with pytest.raises(scoped.UserMdConflict):
+        provider.approve_dream_proposal("up-2")
+    assert [p["status"] for p in provider.dream_proposals()] == ["pending"]
+    assert "Likes tea" not in scoped.user_md_entries(tmp_path)
+    monkeypatch.undo()
+    provider.approve_dream_proposal("up-2")
+    assert "Likes tea" in scoped.user_md_entries(tmp_path)
+
+
+def test_concurrent_appends_from_threads_lose_nothing(tmp_path):
+    import threading
+
+    texts = [f"Entry {i}" for i in range(12)]
+    errors: list[BaseException] = []
+
+    def run(t):
+        try:
+            scoped.append_user_md(tmp_path, t)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(t,)) for t in texts]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not errors
+    assert sorted(scoped.user_md_entries(tmp_path)) == sorted(texts)

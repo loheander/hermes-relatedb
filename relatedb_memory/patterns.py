@@ -58,6 +58,10 @@ PREVIOUSLY_CLOSED = "previously_closed"
 DUPLICATE_SLOT = "duplicate_slot_in_answer"
 PATTERN_NOT_OPEN = "pattern_not_open"
 STATEMENT_NOT_EXPLICIT = "statement_not_explicit"
+#: Strict provenance (ADR-0018, #98): the evidence spans several projects, or a project and none.
+SCOPE_UNVERIFIED = "scope_unverified"
+#: Strict provenance: a scoped pattern is retired only by a statement recorded in the same scope.
+STATEMENT_OUT_OF_SCOPE = "statement_out_of_scope"
 
 _PATTERN_KEYS = frozenset({"scope", "topic", "text", "evidence"})
 _RETIRE_KEYS = frozenset({"pattern", "statement"})
@@ -186,6 +190,27 @@ def original_episodes(query: Query, episodes: set[str]) -> set[str]:
 def support_of(query: Query, observation_ids: Sequence[str]) -> set[str]:
     """The distinct original episodes behind the given observations (their count is the support)."""
     return original_episodes(query, _source_episodes(query, observation_ids))
+
+
+def _episode_projects(query: Query, episodes: set[str]) -> set[str | None]:
+    """The projects of the given episodes; ``None`` stands for an episode that has no project."""
+    if not episodes:
+        return set()
+    rows = query("MATCH (e:Episode) WHERE e.id IN $ids RETURN e.id AS id, e.project AS project", ids=sorted(episodes))
+    return {row["project"] or None for row in rows}
+
+
+def derive_scope(query: Query, evidence: Sequence[str]) -> tuple[str | None, list[str | None] | None]:
+    """The pattern scope strict provenance derives from the source episodes of ``evidence`` (ADR-0018, #98).
+
+    Returns ``(scope, None)`` when it is decided: the one project all original source episodes were recorded
+    in, or ``None`` (personal) when none of them has a project. Returns ``(None, projects)`` when the evidence
+    spans more than one project, or a project and episodes without one: the scope cannot be verified.
+    """
+    projects = _episode_projects(query, support_of(query, evidence))
+    if len(projects) <= 1:
+        return (next(iter(projects), None), None)
+    return None, sorted(projects, key=lambda p: (p is None, p or ""))
 
 
 def _open_observations(query: Query, ids: Sequence[str]) -> set[str]:
@@ -469,7 +494,7 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
         applied, rejected = _publish(
             store, props_for=props_for, revision=revision, patterns=patterns, retirements=retirements,
             rejected=rejected, answered=answered, every=every, refreshed=refreshed, embedder=embedder,
-            min_episodes=config.dream_pattern_min_episodes,
+            min_episodes=config.dream_pattern_min_episodes, strict_provenance=config.dream_strict_provenance,
         )
     except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
         message = f"{type(exc).__name__}: {exc}"
@@ -486,7 +511,9 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
     return {"outcome": "completed", "run_id": run_id, "applied": applied, "rejected": rejected, "message": done}
 
 
-def _assess_retirement(query: Query, raw: Mapping[str, str], revision: int, conn: Any) -> tuple[str | None, str]:
+def _assess_retirement(
+    query: Query, raw: Mapping[str, str], revision: int, conn: Any, *, strict_provenance: bool = False
+) -> tuple[str | None, str]:
     """``(rejection reason, slot of the pattern)`` for one retirement, reading the store as it is now."""
     patterns = query(
         "MATCH (p:Fact {id: $id}) WHERE p.kind = $kind AND p.closedAt IS NULL RETURN p.slot AS slot", id=raw["pattern"], kind=PATTERN_KIND
@@ -504,6 +531,13 @@ def _assess_retirement(query: Query, raw: Mapping[str, str], revision: int, conn
     )
     if not statements:
         return STATEMENT_NOT_EXPLICIT, slot
+    scope = pattern_scope(slot)
+    if strict_provenance and scope is not None:
+        sources = query(
+            "MATCH (f:Fact {id: $id})-[:FROM]->(e:Episode) RETURN DISTINCT e.id AS id", id=raw["statement"]
+        )
+        if _episode_projects(query, {r["id"] for r in sources}) != {scope}:
+            return STATEMENT_OUT_OF_SCOPE, slot
     return None, slot
 
 
@@ -520,6 +554,7 @@ def _publish(
     refreshed: Sequence[dict[str, Any]],
     embedder: Embedder,
     min_episodes: int,
+    strict_provenance: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Retire, write and update patterns and record the ``DreamRun`` in one transaction."""
     prepared = [
@@ -545,7 +580,7 @@ def _publish(
 
         retired_slots: set[str] = set()  # this pass's own closes advance the revision of these slots
         for raw in retirements:
-            reason, retired_slot = _assess_retirement(query, raw, revision, conn)
+            reason, retired_slot = _assess_retirement(query, raw, revision, conn, strict_provenance=strict_provenance)
             if reason is not None:
                 final_rejected.append({"reason": reason, "proposal": dict(raw)})
                 continue
@@ -557,11 +592,22 @@ def _publish(
         claimed: set[str] = set()
         for p in prepared:
             public = {"scope": p["scope"], "topic": p["topic"], "text": p["text"], "evidence": p["evidence"]}
-            slot = p["slot"]
             reason: str | None = None
+            extra: dict[str, Any] = {}
             support: set[str] = set()
             existing: dict[str, Any] | None = None
-            if slot in claimed:
+            if strict_provenance:
+                # the scope the model names is not trusted: it comes from the evidence's source episodes
+                derived, spanning = derive_scope(query, p["evidence"])
+                if spanning is not None:
+                    reason, extra = SCOPE_UNVERIFIED, {"projects": spanning}
+                else:
+                    p = {**p, "scope": derived, "slot": pattern_slot(derived, p["topic"])}
+                    public = {**public, "scope": derived}
+            slot = p["slot"]
+            if reason is not None:
+                pass
+            elif slot in claimed:
                 reason = DUPLICATE_SLOT
             elif slot not in retired_slots and _dream._slot_changed_since(conn, slot, revision):
                 reason = _dream.STALE_REVISION
@@ -594,7 +640,7 @@ def _publish(
                         if len(support) < min_episodes:
                             reason = SUPPORT_BELOW_MINIMUM
             if reason is not None:
-                final_rejected.append({"reason": reason, "proposal": public, **({"support": len(support)} if support else {})})
+                final_rejected.append({"reason": reason, "proposal": public, **extra, **({"support": len(support)} if support else {})})
                 continue
             claimed.add(slot)
             plans.append({**p, "public": public, "existing": existing, "support": sorted(support)})

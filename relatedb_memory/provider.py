@@ -558,10 +558,21 @@ class RelateDBMemoryProvider(_Base):
             _LOG.debug("relatedb: could not stamp recalled decisions", exc_info=True)
 
     def dream_proposals(self) -> list[dict[str, Any]]:
-        """The ``USER.md`` proposals of Dream Mode, pending first: ``{"id", "target", "text", "status"}``."""
-        from . import scoped
+        """The Dream Mode review list, pending first.
 
-        return scoped.list_proposals(self.store)
+        ``USER.md`` proposals are ``{"id", "target": "USER.md", "text", "status"}``. A decision that strict
+        provenance held back (ADR-0018) is listed beside them as ``{"id", "type": "decision", "target": None,
+        "text", "status", "reason": "scope_unverified", "decision", "scope", "cause", "source_episode",
+        "source_project"}``. ``decision`` is the model's proposed text; ``text`` is a label that never repeats
+        it, so a consumer that treats ``text`` as ``USER.md`` content never sees a project decision. Resolve
+        one with ``approve_held_back``, ``reassign_held_back`` or ``reject_held_back``, never with
+        ``approve_dream_proposal``.
+        """
+        from . import heldback, scoped
+
+        rows = scoped.list_proposals(self.store) + heldback.as_proposals(self.store)
+        rows.sort(key=lambda r: r["status"] != "pending")
+        return rows
 
     def dream_patterns(self, include_closed: bool = False) -> list[dict[str, Any]]:
         """The inferred patterns (ADR-0014): ``{"id", "topic", "scope", "text", "type": "pattern", "status", "support", "sources"}``.

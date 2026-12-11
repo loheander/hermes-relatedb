@@ -88,8 +88,9 @@ _TRIVIAL_TOKENS = frozenset(
 
 _STATIC_SYSTEM_PROMPT = (
     "RelateDB bi-temporal memory is active. Use `relatedb_remember` to store durable "
-    "facts, `relatedb_recall` to search active memories, `relatedb_as_of` to audit "
-    "historical state, and `relatedb_provenance` to inspect supporting episodes."
+    "facts, `relatedb_correct` when the user says a stored fact is wrong, `relatedb_recall` to search "
+    "active memories, `relatedb_as_of` to audit historical state, and `relatedb_provenance` to "
+    "inspect supporting episodes."
 )
 
 
@@ -166,6 +167,26 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "slot": {"type": "string", "description": "Slot to retract."},
                     "fact_id": {"type": "string", "description": "Specific fact ID to close."},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "relatedb_correct",
+            "description": (
+                "Record an explicit user correction: the user has said that what memory holds for a slot is wrong "
+                "or has changed. The new text replaces the open fact of the slot at once and the old version is "
+                "kept, closed, with its history. An explicit correction outranks anything Dream Mode infers. Use "
+                "it only when the user states the correction; use `relatedb_remember` for an ordinary update."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slot": {"type": "string", "description": "Slot of the fact being corrected."},
+                    "text": {"type": "string", "description": "The corrected statement."},
+                },
+                "required": ["slot", "text"],
             },
         },
     },
@@ -262,6 +283,9 @@ def _spawn_bg(target: Any, name: str) -> threading.Thread:
 def _format_recall_block(hits: list[dict[str, Any]]) -> str:
     lines = ["[RelateDB Memory]"]
     for hit in hits:
+        if hit.get("unconfirmed"):
+            lines.append(f"- {hit['text']} for {hit['slot']} (slot={hit['slot']}; a Dream run was rolled back)")
+            continue
         line = f"- {hit['text']}"
         meta: list[str] = []
         if hit.get("slot"):
@@ -281,6 +305,8 @@ def _format_recall_block(hits: list[dict[str, Any]]) -> str:
                 meta.append(f"speaker={hit['speaker']}")
             if hit.get("support"):
                 meta.append(f"support={hit['support']}")
+        if hit.get("conflicts"):
+            meta.append(f"conflict=unresolved with {', '.join(hit['conflicts'])}")
         if (hit.get("seen") or 0) > 1:
             meta.append(f"seen={hit['seen']}")
         if hit.get("replaced"):
@@ -744,6 +770,32 @@ class RelateDBMemoryProvider(_Base):
                 self._flag_duplicates(store, fact_id)
             return json.dumps({"status": "ok", "fact_id": fact_id, "slot": slot})
 
+        if tool_name == "relatedb_correct":
+            text = str(args["text"])
+            slot = str(args["slot"])
+            if not text.strip() or not slot.strip():
+                return json.dumps({"error": "'slot' and 'text' must not be empty"})
+            uid = uuid.uuid4().hex[:12]
+            ep_id = f"ep-corr-{uid}"
+            fact_id = f"f-corr-{uid}"
+            store.record_episode(
+                episode_id=ep_id, session=active_session, kind="tool_call", at=now, text=f"Correction of {slot}: {text}"
+            )
+            vec = embedder.embed_one(text) if embedder is not None else None
+            store.record_fact(
+                fact_id=fact_id,
+                text=text,
+                slot=slot,
+                valid_from=now,
+                recorded_at=now,
+                episode_id=ep_id,
+                embedding=vec,
+                origin="correction",
+            )
+            if vec is not None:
+                self._flag_duplicates(store, fact_id)
+            return json.dumps({"status": "ok", "fact_id": fact_id, "slot": slot})
+
         if tool_name == "relatedb_forget":
             slot = args.get("slot")
             fact_id = args.get("fact_id")
@@ -751,13 +803,8 @@ class RelateDBMemoryProvider(_Base):
                 count = store.retract_slot(slot=str(slot), valid_to=now, closed_at=now)
                 return json.dumps({"status": "ok", "retracted": count, "slot": slot})
             if fact_id:
-                rows = store.run(
-                    "MATCH (f:Fact {id: $fid}) WHERE f.closedAt IS NULL "
-                    "SET f.validTo = $now, f.closedAt = $now RETURN count(f) AS c",
-                    fid=str(fact_id),
-                    now=now,
-                )
-                return json.dumps({"status": "ok", "retracted": rows[0]["c"] if rows else 0})
+                count = store.close_fact(fact_id=str(fact_id), valid_to=now, closed_at=now)
+                return json.dumps({"status": "ok", "retracted": count})
             return json.dumps({"error": "Either 'slot' or 'fact_id' is required"})
 
         if tool_name == "relatedb_recall":

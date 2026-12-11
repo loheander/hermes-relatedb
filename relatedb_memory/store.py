@@ -5,6 +5,7 @@ See ADR-0002, ADR-0005, and tests/e2e/features/memory_schema.feature.
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
@@ -23,6 +24,7 @@ from .schema import (
     OBSERVATION_KINDS,
     OBSERVATION_ORIGINS,
     OBSERVATION_SPEAKERS,
+    STORE_NODE_ID,
     ensure_schema,
     origin_for_episode_kind,
     validate_embedding_dim,
@@ -32,6 +34,8 @@ from .schema import (
 DEFAULT_CAPTURED_SHARE = 0.5
 #: Default share of ``k`` that derived observations may fill in recall (ADR-0011).
 DEFAULT_OBSERVATION_SHARE = 0.25
+#: What recall prints for a slot a rollback left without an open fact (ADR-0012).
+NO_CONFIRMED_DECISION = "No confirmed decision"
 RECALL_POOL_FACTOR = 10
 RECALL_POOL_MIN = 64
 
@@ -67,6 +71,28 @@ class _WorkItem:
 _CLOSE_SENTINEL = object()
 
 
+def bump_revision(conn: Any) -> int:
+    """Advance the store revision counter by one inside the caller's write and return it (ADR-0012).
+
+    Every write that can change what a Dream proposal assumed (a fact write, a supersession, a
+    retraction) calls this on the single worker thread, so the counter only ever grows.
+    """
+    rows = list(
+        conn.execute(
+            "MERGE (s:Store {id: $id}) ON CREATE SET s.revision = 0 "
+            "SET s.revision = s.revision + 1 RETURN s.revision AS revision",
+            {"id": STORE_NODE_ID},
+        )
+    )
+    return int(rows[0]["revision"])
+
+
+def read_revision(conn: Any) -> int:
+    """The current store revision, 0 for a store that has not seen a counted write."""
+    rows = list(conn.execute("MATCH (s:Store {id: $id}) RETURN s.revision AS revision", {"id": STORE_NODE_ID}))
+    return int(rows[0]["revision"]) if rows and rows[0]["revision"] is not None else 0
+
+
 def _spawn_worker(target: Callable[[], None], name: str) -> threading.Thread:
     """Spawn a worker thread, propagating Hermes contextvars when available."""
     try:
@@ -81,6 +107,20 @@ def _spawn_worker(target: Callable[[], None], name: str) -> threading.Thread:
 
 def _is_retryable(exc: BaseException) -> bool:
     return getattr(exc, "retryable", False) is True
+
+
+def conflict_op(fact_id: str, other_id: str, detected_at: str) -> Callable[[Any], None]:
+    """The worker-thread function that adds one ``CONFLICTS_WITH`` edge; a repeat adds nothing."""
+
+    def _op(conn: Any) -> None:
+        conn.execute(
+            "MATCH (a:Fact {id: $a}), (b:Fact {id: $b}) "
+            "WHERE NOT EXISTS { MATCH (a)-[:CONFLICTS_WITH]-(b) } "
+            "CREATE (a)-[:CONFLICTS_WITH {detectedAt: $at}]->(b)",
+            {"a": fact_id, "b": other_id, "at": detected_at},
+        )
+
+    return _op
 
 
 class RelateStore:
@@ -325,6 +365,7 @@ class RelateStore:
         embedding: Sequence[float] | None = None,
         supersedes_slot: str | None = None,
         origin: str | None = None,
+        run_id: str | None = None,
     ) -> None:
         """Idempotently upsert a ``:Fact``, link provenance, and supersede prior open slot facts.
 
@@ -333,6 +374,7 @@ class RelateStore:
 
         ``origin`` records how the fact was captured (see ``schema.FACT_ORIGINS``).
         When omitted it is derived from the kind of the ``episode_id`` episode.
+        ``run_id`` marks a fact derived by a Dream run (ADR-0012).
         """
         if origin is not None and origin not in FACT_ORIGINS:
             raise ValueError(f"Unsupported fact origin {origin!r}; expected one of {sorted(FACT_ORIGINS)}")
@@ -354,6 +396,7 @@ class RelateStore:
                 vec=vec,
                 supersedes_slot=supersedes_slot,
                 origin=origin,
+                run_id=run_id,
             )
         )
 
@@ -370,14 +413,28 @@ class RelateStore:
         vec: str | None,
         supersedes_slot: str | None,
         origin: str | None,
+        run_id: str | None = None,
     ) -> Callable[[Any], None]:
         """Return the worker-thread function that writes one fact and its links.
 
         ``record_fact`` submits it alone; the Dream publish runs it inside a larger
         transaction so the fact, the checkpoint and the run record commit together.
+        A write that changes the graph advances the store revision and stamps it on the
+        fact and on every fact it closes (ADR-0012); replaying a write that changes
+        nothing leaves the revision, and so the graph, as it was.
         """
 
         def _op(conn: Any) -> None:
+            is_new = not list(conn.execute("MATCH (f:Fact {id: $fact_id}) RETURN f.id AS id", {"fact_id": fact_id}))
+            counted: list[int] = []
+
+            def revision() -> int:
+                if not counted:
+                    counted.append(bump_revision(conn))
+                return counted[0]
+
+            if is_new:
+                revision()
             if vec is not None:
                 conn.execute(
                     "MERGE (f:Fact {id: $fact_id}) "
@@ -424,6 +481,16 @@ class RelateStore:
                 "MATCH (f:Fact {id: $fact_id}) WHERE f.origin IS NULL SET f.origin = $origin",
                 {"fact_id": fact_id, "origin": fact_origin},
             )
+            if is_new:
+                conn.execute(
+                    "MATCH (f:Fact {id: $fact_id}) SET f.revision = $revision",
+                    {"fact_id": fact_id, "revision": revision()},
+                )
+            if run_id is not None:
+                conn.execute(
+                    "MATCH (f:Fact {id: $fact_id}) WHERE f.runId IS NULL SET f.runId = $run_id",
+                    {"fact_id": fact_id, "run_id": run_id},
+                )
             for key in about_keys:
                 conn.execute(
                     "MATCH (f:Fact {id: $fact_id}) "
@@ -431,23 +498,22 @@ class RelateStore:
                     "MERGE (f)-[:ABOUT]->(e)",
                     {"fact_id": fact_id, "key": key},
                 )
-            if slot is not None:
-                conn.execute(
-                    "MATCH (new:Fact {id: $fact_id}), (old:Fact) "
-                    "WHERE old.slot = $slot AND old <> new "
-                    "AND old.closedAt IS NULL AND old.recordedAt <= new.recordedAt "
-                    "SET old.validTo = new.validFrom, old.closedAt = new.recordedAt "
-                    "MERGE (new)-[:SUPERSEDES]->(old)",
-                    {"fact_id": fact_id, "slot": slot},
-                )
-            if supersedes_slot is not None and supersedes_slot != slot:
-                conn.execute(
-                    "MATCH (new:Fact {id: $fact_id}), (old:Fact) "
+            for old_slot in dict.fromkeys(x for x in (slot, supersedes_slot) if x is not None):
+                where = (
                     "WHERE old.slot = $old_slot AND old <> new "
                     "AND old.closedAt IS NULL AND old.recordedAt <= new.recordedAt "
-                    "SET old.validTo = new.validFrom, old.closedAt = new.recordedAt "
+                )
+                params = {"fact_id": fact_id, "old_slot": old_slot}
+                found = list(
+                    conn.execute("MATCH (new:Fact {id: $fact_id}), (old:Fact) " + where + "RETURN count(old) AS c", params)
+                )
+                if not found or not found[0]["c"]:
+                    continue
+                conn.execute(
+                    "MATCH (new:Fact {id: $fact_id}), (old:Fact) " + where
+                    + "SET old.validTo = new.validFrom, old.closedAt = new.recordedAt, old.revision = $revision "
                     "MERGE (new)-[:SUPERSEDES]->(old)",
-                    {"fact_id": fact_id, "old_slot": supersedes_slot},
+                    {**params, "revision": revision()},
                 )
 
         return _op
@@ -546,18 +612,48 @@ class RelateStore:
         """Close the active fact in ``slot`` without deleting it; return count closed."""
 
         def _op(conn: Any) -> int:
+            if not list(conn.execute("MATCH (f:Fact {slot: $slot}) WHERE f.closedAt IS NULL RETURN f.id AS id", {"slot": slot})):
+                return 0
+            revision = bump_revision(conn)
             rows = list(
                 conn.execute(
                     "MATCH (f:Fact {slot: $slot}) "
                     "WHERE f.closedAt IS NULL "
-                    "SET f.validTo = $valid_to, f.closedAt = $closed_at "
+                    "SET f.validTo = $valid_to, f.closedAt = $closed_at, f.revision = $revision "
                     "RETURN count(f) AS retracted",
-                    {"slot": slot, "valid_to": valid_to, "closed_at": closed_at},
+                    {"slot": slot, "valid_to": valid_to, "closed_at": closed_at, "revision": revision},
                 )
             )
             return int(rows[0]["retracted"]) if rows else 0
 
         return self.submit(_op)
+
+    def close_fact(self, *, fact_id: str, valid_to: str, closed_at: str) -> int:
+        """Close one open fact by id without deleting it; return count closed (0 or 1)."""
+
+        def _op(conn: Any) -> int:
+            if not list(conn.execute("MATCH (f:Fact {id: $id}) WHERE f.closedAt IS NULL RETURN f.id AS id", {"id": fact_id})):
+                return 0
+            revision = bump_revision(conn)
+            rows = list(
+                conn.execute(
+                    "MATCH (f:Fact {id: $id}) WHERE f.closedAt IS NULL "
+                    "SET f.validTo = $valid_to, f.closedAt = $closed_at, f.revision = $revision "
+                    "RETURN count(f) AS closed",
+                    {"id": fact_id, "valid_to": valid_to, "closed_at": closed_at, "revision": revision},
+                )
+            )
+            return int(rows[0]["closed"]) if rows else 0
+
+        return self.submit(_op)
+
+    def revision(self) -> int:
+        """The store revision: the number of counted writes so far (ADR-0012)."""
+        return self.submit(read_revision)
+
+    def record_conflict(self, *, fact_id: str, other_id: str, detected_at: str) -> None:
+        """Link two open facts as a possible conflict; both stay open (ADR-0012)."""
+        self.submit(conflict_op(fact_id, other_id, detected_at))
 
     def open_facts_with_slot_prefix(self, prefix: str) -> list[dict[str, str]]:
         """Return ``{slot, text}`` for open facts whose slot starts with ``prefix``."""
@@ -662,6 +758,7 @@ class RelateStore:
             "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
             "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
             "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
+            "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts, "
             "COLLECT { MATCH (f)-[:DUPLICATE_OF]->(c:Fact) WHERE c.closedAt IS NULL RETURN c.id } AS canon "
             "ORDER BY score DESC",
             q=vec,
@@ -691,7 +788,85 @@ class RelateStore:
             # The user's own words outrank an assistant's reading of them at any score.
             observations.sort(key=lambda h: (h["speaker"] != "user", -h["score"], h["id"]))
             hits.extend(observations[: min(observation_cap, k - len(hits))])
+        hits = self._with_conflict_partners(hits, dedupe)
+        room = k - len(hits)
+        if room > 0:
+            hits.extend(self._unconfirmed_slots(query_vector, room))
         return hits
+
+    def _open_fact_rows(self, ids: Sequence[str]) -> list[dict[str, Any]]:
+        return self.run(
+            "MATCH (f:Fact) WHERE f.id IN $ids AND f.closedAt IS NULL "
+            "MATCH (f)-[:FROM]->(ep:Episode) "
+            "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
+            "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
+            "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
+            "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
+            "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
+            "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts",
+            ids=sorted(set(ids)),
+        )
+
+    def _with_conflict_partners(self, hits: list[dict[str, Any]], dedupe: bool) -> list[dict[str, Any]]:
+        """Show both sides of an unresolved conflict (ADR-0012).
+
+        A hit with a ``CONFLICTS_WITH`` partner that recall did not return pulls the partner in, even
+        past ``k``, so recall never picks a side. Each such hit lists its partners in ``conflicts``.
+        """
+        present = {h["id"] for h in hits}
+        missing = sorted({pid for h in hits for pid in h.get("conflicts", ()) if pid not in present})
+        if not missing:
+            return hits
+        scores = {pid: h["score"] for h in hits for pid in h.get("conflicts", ())}
+        for row in self._open_fact_rows(missing):
+            origin = row["origin"] or origin_for_episode_kind(row["ep_kind"])
+            hit_row = {**row, "score": scores.get(row["id"], 0.0), "seen": 1}
+            hits.append(self._hit(hit_row, origin, dedupe))
+        return hits
+
+    def _unconfirmed_slots(self, query_vector: Sequence[float], room: int) -> list[dict[str, Any]]:
+        """Slots a rollback left without an open fact, best match first, at most ``room`` (ADR-0012).
+
+        Rollback restores nothing, so recall must not stay silent about such a slot: it prints
+        ``No confirmed decision`` for it, ranked by how close its rolled-back fact is to the query.
+        """
+        rows = self.run(
+            "MATCH (f:Fact)-[:PROPOSED_BY]->(r:DreamRun) "
+            "WHERE r.rolledBackAt IS NOT NULL AND f.slot IS NOT NULL AND f.closedAt = r.rolledBackAt "
+            "RETURN f.slot AS slot, f.embedding AS vec"
+        )
+        slots = sorted({r["slot"] for r in rows})
+        if not slots:
+            return []
+        open_slots = {
+            r["slot"]
+            for r in self.run("MATCH (o:Fact) WHERE o.slot IN $slots AND o.closedAt IS NULL RETURN DISTINCT o.slot AS slot", slots=slots)
+        }
+        query = [float(x) for x in query_vector]
+        norm_q = math.sqrt(sum(x * x for x in query)) or 1.0
+        best: dict[str, float] = {}
+        for r in rows:
+            if r["slot"] in open_slots or r["vec"] is None:
+                continue
+            values = [float(x) for x in getattr(r["vec"], "values", r["vec"])]
+            norm_v = math.sqrt(sum(x * x for x in values)) or 1.0
+            score = sum(a * b for a, b in zip(query, values)) / (norm_q * norm_v)
+            best[r["slot"]] = max(best.get(r["slot"], -1.0), score)
+        ranked = sorted(best.items(), key=lambda item: (-item[1], item[0]))[:room]
+        return [
+            {
+                "id": f"unconfirmed:{slot}",
+                "text": NO_CONFIRMED_DECISION,
+                "slot": slot,
+                "origin": None,
+                "score": round(score, 4),
+                "about": [],
+                "learnedFrom": {},
+                "replaced": [],
+                "unconfirmed": True,
+            }
+            for slot, score in ranked
+        ]
 
     @staticmethod
     def _hit(row: dict[str, Any], origin: str, dedupe: bool) -> dict[str, Any]:
@@ -713,6 +888,8 @@ class RelateStore:
             hit["seen"] = row["seen"]
         if origin in OBSERVATION_ORIGINS:
             hit.update(kind=row.get("kind"), speaker=row.get("speaker"), support=row.get("support"))
+        if row.get("conflicts"):
+            hit["conflicts"] = list(row["conflicts"])
         return hit
 
     def _collapse_duplicates(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -736,7 +913,8 @@ class RelateStore:
                 "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
                 "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
                 "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
-                "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced",
+                "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
+                "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts",
                 ids=sorted(wanted),
             ):
                 by_id.setdefault(r["id"], {**r, "score": wanted[r["id"]], "canon": []})

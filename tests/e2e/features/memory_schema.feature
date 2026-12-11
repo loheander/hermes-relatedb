@@ -10,11 +10,20 @@ Feature: Memory graph schema contract
     Entity   {key}                          a thing facts and episodes talk about
     Episode  {id, session, kind, at, text}  one recorded event, the provenance
     Fact     {id, text, slot, origin, validFrom, validTo, recordedAt,
-              closedAt, embedding}          one statement; validTo and closedAt
-                                            are set only once the fact is closed
+              closedAt, embedding, revision, runId}
+                                            one statement; validTo and closedAt
+                                            are set only once the fact is closed;
+                                            revision is the store revision at which
+                                            the fact was written or last closed;
+                                            runId is set only on a fact a Dream run
+                                            derived (ADR-0012)
     Observation (also a Fact) {kind, speaker, support}
                                             a typed fact derived by Dream Mode
                                             from episodes (ADR-0011)
+    Store    {id, revision}                 one node holding the store revision, a
+                                            counter that only grows; it is bumped by
+                                            each write that adds or closes a fact
+                                            (ADR-0012)
 
   Relationships
     (:Fact)-[:FROM]->(:Episode)             the episode a fact was recorded in (an
@@ -25,12 +34,17 @@ Feature: Memory graph schema contract
     (:Fact)-[:DUPLICATE_OF {score, detectedAt}]->(:Fact)
                                             flags a near-duplicate open fact and
                                             points at its canonical fact (ADR-0008)
+    (:Fact)-[:CONFLICTS_WITH {detectedAt}]->(:Fact)
+                                            two open facts that may contradict each
+                                            other; neither is closed and recall marks
+                                            both (ADR-0012)
     (:Observation)-[:DERIVED_FROM]->(:Episode | :Fact)
                                             the evidence an observation came from;
                                             at least one link (ADR-0011)
 
   Fact.origin says how the fact was captured: turn, pre_compress, memory_write,
-  remember or dream (an observation). Recall ranks by it (ADR-0007, ADR-0011).
+  remember, correction (an explicit user correction) or dream (derived by Dream
+  Mode). Recall ranks by it (ADR-0007, ADR-0011, ADR-0012).
   Observation.kind is one of statement, interpretation, question, assumption or
   decision; speaker is user or assistant; support is the number of distinct
   source episodes. Episode.kind is one of message,
@@ -46,22 +60,24 @@ Feature: Memory graph schema contract
 
   Scenario: The graph has exactly the documented labels and properties
     Given a store written through every write path
-    Then the node labels are exactly "Entity, Episode, Fact, Observation"
+    Then the node labels are exactly "Entity, Episode, Fact, Observation, Store"
     And the "Entity" nodes have exactly the properties "key"
     And the "Episode" nodes have exactly the properties "at, id, kind, session, text"
-    And the "Fact" nodes have exactly the properties "closedAt, embedding, id, kind, origin, recordedAt, slot, speaker, support, text, validFrom, validTo"
-    And the "Observation" nodes have exactly the properties "embedding, id, kind, origin, recordedAt, speaker, support, text, validFrom"
+    And the "Fact" nodes have exactly the properties "closedAt, embedding, id, kind, origin, recordedAt, revision, runId, slot, speaker, support, text, validFrom, validTo"
+    And the "Observation" nodes have exactly the properties "embedding, id, kind, origin, recordedAt, revision, speaker, support, text, validFrom"
+    And the "Store" nodes have exactly the properties "id, revision"
 
   Scenario: The graph has exactly the documented relationship types and directions
     Given a store written through every write path
-    Then the relationships are exactly "ABOUT:Fact>Entity, DERIVED_FROM:Fact+Observation>Episode, DERIVED_FROM:Fact+Observation>Fact, DUPLICATE_OF:Fact>Fact, FROM:Fact>Episode, FROM:Fact+Observation>Episode, MENTIONS:Episode>Entity, SUPERSEDES:Fact>Fact"
+    Then the relationships are exactly "ABOUT:Fact>Entity, CONFLICTS_WITH:Fact>Fact, DERIVED_FROM:Fact+Observation>Episode, DERIVED_FROM:Fact+Observation>Fact, DUPLICATE_OF:Fact>Fact, FROM:Fact>Episode, FROM:Fact+Observation>Episode, MENTIONS:Episode>Entity, SUPERSEDES:Fact>Fact"
     And the "DUPLICATE_OF" relationships have exactly the properties "detectedAt, score"
+    And the "CONFLICTS_WITH" relationships have exactly the properties "detectedAt"
     And the "SUPERSEDES" relationships have no properties
 
   Scenario: Episode kinds and fact origins are closed sets
     Given an open schema store
     Then the allowed episode kinds are exactly "delegation, memory_write, message, pre_compress, tool_call"
-    And the allowed fact origins are exactly "dream, memory_write, pre_compress, remember, turn"
+    And the allowed fact origins are exactly "correction, dream, memory_write, pre_compress, remember, turn"
     And recording an episode of kind "gossip" is rejected
     And recording a fact with origin "rumour" is rejected
 

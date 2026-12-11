@@ -27,6 +27,14 @@ reads captured episodes, asks the model for typed, source-linked observations un
 schema, and stores the valid ones as ``(:Fact:Observation)``. It is not wired to the idle
 task or the CLI yet, and it never changes an episode or a non-observation fact.
 
+Corrections and revision-checked apply (ADR-0012): a proposal is a ``fact``, a ``correction`` of
+existing facts or a ``profile``. The run reads the store revision before the model call. Apply
+goes through the writer in one transaction, and each proposal is first checked against the
+state the run read: a slot or fact that changed since is rejected as ``stale_revision`` and the
+checkpoint stays before the episodes it cites, so the next run re-evaluates it; a slot whose open
+fact is an explicit user correction is never overwritten (``contradicts_explicit_correction``).
+``rollback_run`` closes the facts a run derived and keeps the history.
+
 Strict route mode (ADR-0016, ``dream_fallback: refuse``): the run refuses before any
 call when the slot has a ``fallback_chain`` or when nothing prevents the implicit
 main-model fallback (``relatedb_memory.strict``). The call runs inside a Dream scope
@@ -55,15 +63,19 @@ from . import strict as _strict
 from .embedder import Embedder, format_vector, get_embedder
 from .route import HOW_TO_SET, RouteUnavailable, SlotRoute, resolve_route
 from .schema import OBSERVATION_KINDS, OBSERVATION_ORIGINS, OBSERVATION_SPEAKERS
-from .store import RelateStore
+from .store import RelateStore, bump_revision, conflict_op, read_revision
 
 _LOG = logging.getLogger(__name__)
 
 TASK_KEY = "relatedb_consolidation"  # the same key as ``route.TASK_KEY``
 IDLE_TASK_NAME = "relatedb-dream"
 SCHEMA_NAME = "relatedb_dream_proposals"
-PROPOSAL_KINDS = ("fact", "profile")
-_PROPOSAL_KEYS = frozenset({"kind", "text", "slot", "source_episodes"})
+PROPOSAL_KINDS = ("fact", "correction", "profile")
+CORRECTION_CERTAINTIES = ("clear", "ambiguous")
+_PROPOSAL_KEYS = frozenset({"kind", "text", "slot", "source_episodes", "corrects", "certainty"})
+#: Reason codes of a proposal refused at apply time (ADR-0012), beyond schema errors.
+STALE_REVISION = "stale_revision"
+CONTRADICTS_EXPLICIT = "contradicts_explicit_correction"
 
 #: Closed schema the model must answer with (ADR-0009). Anything else is rejected.
 PROPOSAL_SCHEMA: dict[str, Any] = {
@@ -82,6 +94,8 @@ PROPOSAL_SCHEMA: dict[str, Any] = {
                     "text": {"type": "string"},
                     "slot": {"type": "string"},
                     "source_episodes": {"type": "array", "items": {"type": "string"}},
+                    "corrects": {"type": "array", "items": {"type": "string"}},
+                    "certainty": {"type": "string", "enum": list(CORRECTION_CERTAINTIES)},
                 },
             },
         }
@@ -95,6 +109,11 @@ INSTRUCTIONS = (
     "short slash-separated 'slot' that names what it is about (for example 'prefs/drink'); "
     "a new fact in a slot replaces the old one. Use kind 'profile' for a change to the "
     "user's profile that a person should review; it is never applied automatically. "
+    "Use kind 'correction' only when an episode shows the user saying that an existing stored fact is "
+    "wrong or has changed: give the corrected 'text', the ids of the stored facts it corrects in "
+    "'corrects', and 'certainty' 'clear' when it plainly replaces them or 'ambiguous' when it might "
+    "only describe another context; an ambiguous correction also needs the 'slot' of the new "
+    "statement, and both statements stay visible as a possible conflict. "
     "Every proposal must cite the ids of the episodes it comes from in 'source_episodes', "
     "using only the ids given. You cannot delete or retract anything. "
     "Answer with JSON of the form {\"proposals\": [...]}; an empty list is fine."
@@ -264,12 +283,34 @@ def _reject_reason(raw: Any, allowed: set[str]) -> str | None:
         slot = raw.get("slot")
         if not isinstance(slot, str) or not slot.strip():
             return "a fact needs a slot"
+    if kind != "correction" and ({"corrects", "certainty"} & set(raw)):
+        return "corrects and certainty belong to a correction"
+    if kind == "correction":
+        error = _correction_shape_error(raw)
+        if error is not None:
+            return error
     sources = raw.get("source_episodes")
     if not isinstance(sources, list) or not sources or not all(isinstance(s, str) for s in sources):
         return "source_episodes is missing"
     outside = [s for s in sources if s not in allowed]
     if outside:
         return f"source episodes outside the batch: {outside}"
+    return None
+
+
+def _correction_shape_error(raw: Mapping[str, Any]) -> str | None:
+    corrects = raw.get("corrects")
+    if not isinstance(corrects, list) or not corrects or not all(isinstance(c, str) and c for c in corrects):
+        return "a correction needs corrects, the ids of the facts it corrects"
+    certainty = raw.get("certainty")
+    if certainty not in CORRECTION_CERTAINTIES:
+        return f"certainty {certainty!r} is not allowed; expected one of {list(CORRECTION_CERTAINTIES)}"
+    slot = raw.get("slot")
+    if certainty == "ambiguous":
+        if not isinstance(slot, str) or not slot.strip():
+            return "an ambiguous correction needs the slot of its new statement"
+    elif slot is not None:
+        return "a clear correction takes the slot of the fact it corrects; omit slot"
     return None
 
 
@@ -332,60 +373,164 @@ def _record_run(store: RelateStore, props: Mapping[str, Any]) -> None:
     store.submit(_write_run_op(props, []))
 
 
+def _rows(conn: Any, cypher: str, **params: Any) -> list[dict[str, Any]]:
+    return list(conn.execute(cypher, params or None))
+
+
+def _slot_changed_since(conn: Any, slot: str | None, revision: int) -> bool:
+    """Whether any fact of ``slot`` (open or closed) was written or closed after ``revision``."""
+    if slot is None:
+        return False
+    rows = _rows(conn, "MATCH (f:Fact) WHERE f.slot = $slot AND f.revision > $rev RETURN count(f) AS c", slot=slot, rev=revision)
+    return bool(rows and rows[0]["c"])
+
+
+def _assess(conn: Any, proposal: Mapping[str, Any], revision: int) -> tuple[str | None, dict[str, Any]]:
+    """Check one fact or correction proposal against the store as it is now (ADR-0012).
+
+    Returns ``(reason, plan)``: ``reason`` is the rejection code or None, ``plan`` says what to write.
+    The revision check comes first, so a proposal a concurrent write made stale is retried, and the
+    explicit-correction rule then decides it for good. Reads only.
+    """
+    kind = proposal["kind"]
+    targets: list[dict[str, Any]] = []
+    if kind == "correction":
+        ids = list(dict.fromkeys(proposal["corrects"]))
+        found = {
+            r["id"]: r
+            for r in _rows(
+                conn,
+                "MATCH (f:Fact) WHERE f.id IN $ids "
+                "RETURN f.id AS id, f.slot AS slot, f.closedAt AS closed, f.revision AS rev",
+                ids=ids,
+            )
+        }
+        if any(i not in found for i in ids):
+            return "source_missing", {}
+        targets = [found[i] for i in ids]
+        if any((t["rev"] or 0) > revision for t in targets):
+            return STALE_REVISION, {}
+        if proposal["certainty"] == "clear":
+            slots = {t["slot"] for t in targets}
+            if any(_slot_changed_since(conn, slot, revision) for slot in slots):
+                return STALE_REVISION, {}
+        if any(t["closed"] is not None for t in targets):
+            return "source_closed", {}
+        if proposal["certainty"] == "clear":
+            if None in slots:
+                return "source_unslotted", {}
+            if len(slots) != 1:
+                return "sources_span_slots", {}
+            slot = slots.pop()
+        else:
+            slot = proposal["slot"]
+            if slot in {t["slot"] for t in targets}:
+                return "ambiguous_same_slot", {}
+            if _slot_changed_since(conn, slot, revision):
+                return STALE_REVISION, {}
+    else:
+        slot = proposal["slot"]
+        if _slot_changed_since(conn, slot, revision):
+            return STALE_REVISION, {}
+    open_in_slot = _rows(conn, "MATCH (f:Fact) WHERE f.slot = $slot AND f.closedAt IS NULL RETURN f.id AS id, f.text AS text, f.origin AS origin", slot=slot)
+    if any(r["origin"] == "correction" for r in open_in_slot):
+        return CONTRADICTS_EXPLICIT, {}
+    if kind == "correction":
+        covered = _rows(
+            conn,
+            "MATCH (f:Fact) WHERE f.closedAt IS NULL AND toLower(trim(f.text)) = $text RETURN f.id AS id LIMIT 1",
+            text=proposal["text"].strip().lower(),
+        )
+        if covered:
+            return "already_covered", {}
+    else:
+        same = [r for r in open_in_slot if r["text"] == proposal["text"]]
+        if same:
+            return None, {"unchanged": same[0]["id"]}
+    return None, {"slot": slot, "targets": [t["id"] for t in targets]}
+
+
 def _publish(
     store: RelateStore,
     *,
     props: dict[str, Any],
-    batch_ids: Sequence[str],
-    facts: Sequence[dict[str, Any]],
+    batch: Sequence[Mapping[str, Any]],
+    before: str | None,
+    revision: int,
+    proposals: Sequence[dict[str, Any]],
     profiles: Sequence[dict[str, Any]],
     now: str,
-) -> list[dict[str, Any]]:
-    """Publish facts, profile proposals, the checkpoint and the DreamRun in one transaction.
+    advance: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Apply proposals, profile proposals, the checkpoint and the DreamRun in one transaction.
 
-    ``props`` is completed with ``applied`` once each fact is known to be created or
-    unchanged, so the record always matches what was written.
+    Each fact or correction proposal is assessed against the store as the run read it
+    (``revision``) before anything is written, then applied in order. A proposal refused as
+    ``stale_revision`` keeps the checkpoint before the first episode it cites, so the next run
+    re-evaluates it from the graph; an episode counts as processed only when every proposal citing
+    it is applied or terminally rejected. ``props`` is completed with ``applied``, ``rejected`` and
+    the checkpoint, so the record always matches what was written. Returns ``(applied, rejected)``,
+    ``rejected`` including the proposals refused earlier by validation.
     """
     applied: list[dict[str, Any]] = []
+    validation_rejected: list[dict[str, Any]] = list(json.loads(props["rejected"]))
+    rejected: list[dict[str, Any]] = []
+    batch_ids = [row["id"] for row in batch]
 
     def _op(conn: Any) -> None:
-        write_run = _write_run_op(props, batch_ids)
+        applied.clear()
+        rejected[:] = validation_rejected
+        plans: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        stale_sources: set[str] = set()
+        for proposal in proposals:
+            public = {k: v for k, v in proposal.items() if k not in ("id", "vec")}
+            reason, plan = _assess(conn, proposal, revision)
+            if reason is not None:
+                rejected.append({"proposal": public, "reason": reason})
+                if reason == STALE_REVISION:
+                    stale_sources.update(proposal["source_episodes"])
+            else:
+                plans.append((proposal, plan))
+        first_pending = next((i for i, row in enumerate(batch) if row["id"] in stale_sources), len(batch))
+        processed_ids = batch_ids[:first_pending]
+        after = before if first_pending == 0 else encode_checkpoint(batch[first_pending - 1]["at"], batch[first_pending - 1]["id"])
+        if advance:
+            props.pop("checkpointAfter", None)
+            if after is not None:
+                props["checkpointAfter"] = after
+        write_run = _write_run_op(props, processed_ids)
         created: list[str] = []
-        for fact in facts:
-            existing = list(
-                conn.execute(
-                    "MATCH (f:Fact) WHERE f.slot = $slot AND f.closedAt IS NULL RETURN f.id AS id, f.text AS text",
-                    {"slot": fact["slot"]},
-                )
-            )
-            entry = {
-                "kind": "fact",
-                "slot": fact["slot"],
-                "text": fact["text"],
-                "source_episodes": fact["source_episodes"],
-            }
-            if any(row["text"] == fact["text"] for row in existing):
-                applied.append({**entry, "fact_id": existing[0]["id"], "result": "unchanged"})
+        written: dict[tuple[str, str], str] = {}
+        for proposal, plan in plans:
+            public = {k: v for k, v in proposal.items() if k not in ("id", "vec")}
+            entry = {"proposal": public, **{k: v for k, v in public.items() if k in ("kind", "slot", "text", "source_episodes")}}
+            key = (plan.get("slot", ""), _normalise(proposal["text"]))
+            if "unchanged" in plan or (proposal["kind"] == "fact" and key in written):
+                applied.append({**entry, "fact_id": plan.get("unchanged") or written[key], "result": "unchanged"})
                 continue
             store.fact_write_op(
-                fact_id=fact["id"],
-                text=fact["text"],
-                slot=fact["slot"],
+                fact_id=proposal["id"],
+                text=proposal["text"],
+                slot=plan["slot"],
                 valid_from=now,
                 recorded_at=now,
-                episode_id=fact["source_episodes"][0],
+                episode_id=proposal["source_episodes"][0],
                 about_keys=(),
-                vec=fact["vec"],
+                vec=proposal["vec"],
                 supersedes_slot=None,
-                origin=None,
+                origin="dream",
+                run_id=props["id"],
             )(conn)
-            for episode_id in fact["source_episodes"][1:]:
+            for episode_id in proposal["source_episodes"][1:]:
                 conn.execute(
                     "MATCH (f:Fact {id: $id}), (ep:Episode {id: $ep}) MERGE (f)-[:FROM]->(ep)",
-                    {"id": fact["id"], "ep": episode_id},
+                    {"id": proposal["id"], "ep": episode_id},
                 )
-            created.append(fact["id"])
-            applied.append({**entry, "fact_id": fact["id"], "result": "created"})
+            for target in plan["targets"] if proposal.get("certainty") == "ambiguous" else ():
+                conflict_op(proposal["id"], target, now)(conn)
+            created.append(proposal["id"])
+            written[key] = proposal["id"]
+            applied.append({**entry, "fact_id": proposal["id"], "result": "created"})
         for profile in profiles:
             conn.execute(
                 "MERGE (p:ProfileProposal {id: $id}) "
@@ -398,6 +543,7 @@ def _publish(
                     {"id": profile["id"], "ep": episode_id},
                 )
         props["applied"] = json.dumps(applied)
+        props["rejected"] = json.dumps(rejected)
         props["finishedAt"] = _now()
         write_run(conn)
         for fact_id in created:
@@ -413,7 +559,47 @@ def _publish(
 
     with store.transaction():
         store.submit(_op)
-    return applied
+    return applied, rejected
+
+
+def rollback_run(store: RelateStore, run_id: str, *, now: str | None = None) -> dict[str, Any]:
+    """Close the facts one run derived and keep all history (ADR-0012).
+
+    Every still-open fact with that ``runId`` is closed (``closedAt``, ``validTo``) and the
+    ``CONFLICTS_WITH`` edges the run created are removed. Nothing the run superseded is reopened and
+    nothing is deleted; a fact a newer correction already closed stays as it is, and so does the
+    correction. The ``DreamRun`` keeps its record and gets ``rolledBackAt``. Raises ``ValueError``
+    for an unknown run, one that did not complete, or one already rolled back.
+    """
+    stamp = now or _now()
+    result: dict[str, Any] = {}
+
+    def _op(conn: Any) -> None:
+        runs = _rows(conn, "MATCH (r:DreamRun {id: $id}) RETURN r.outcome AS outcome, r.dryRun AS dry, r.rolledBackAt AS rolled", id=run_id)
+        if not runs:
+            raise ValueError(f"no Dream run with id {run_id!r}")
+        if runs[0]["rolled"] is not None:
+            raise ValueError(f"Dream run {run_id!r} was already rolled back at {runs[0]['rolled']}")
+        if runs[0]["outcome"] != "completed" or runs[0]["dry"]:
+            raise ValueError(f"Dream run {run_id!r} did not apply anything, so there is nothing to roll back")
+        if _rows(conn, "MATCH (r:DreamRun {id: $id}) RETURN r.mode AS mode", id=run_id)[0]["mode"] == OBSERVATION_RUN_MODE:
+            raise ValueError(f"Dream run {run_id!r} derived observations, which a rollback does not cover")
+        revision = bump_revision(conn)
+        closed = _rows(
+            conn,
+            "MATCH (f:Fact) WHERE f.runId = $id AND f.closedAt IS NULL "
+            "SET f.validTo = $now, f.closedAt = $now, f.revision = $rev RETURN f.id AS id",
+            id=run_id, now=stamp, rev=revision,
+        )
+        edges = "MATCH (a:Fact)-[c:CONFLICTS_WITH]->(b:Fact) WHERE a.runId = $id OR b.runId = $id "
+        removed = _rows(conn, edges + "RETURN count(c) AS n", id=run_id)
+        conn.execute(edges + "DELETE c", {"id": run_id})
+        conn.execute("MATCH (r:DreamRun {id: $id}) SET r.rolledBackAt = $now", {"id": run_id, "now": stamp})
+        result.update(run_id=run_id, closed=sorted(r["id"] for r in closed), conflicts_removed=int(removed[0]["n"]) if removed else 0, rolled_back_at=stamp)
+
+    with store.transaction():
+        store.submit(_op)
+    return result
 
 
 # -- typed observations (ADR-0011) ---------------------------------------------
@@ -794,14 +980,17 @@ def run_dream(
     limit: int | None = None,
     timeout: float | None = None,
     retries: int = 0,
+    store: RelateStore | None = None,
 ) -> DreamResult:
     """Run the lifecycle once against the profile's store; never raises for an expected failure.
 
     ``db_path`` overrides the profile's store, ``limit`` its ``dream_batch_size``.
+    ``store`` is a store the caller already holds, normally the memory provider's: the run
+    writes through it as the single writer, opens no handle of its own and leaves it open (ADR-0012).
     ``timeout`` (seconds) is passed to Hermes, which applies it per attempt; ``retries``
     adds plugin retries of a transient failure on top of the Hermes ones (ADR-0010).
     """
-    config = _profile_config(home, db_path)
+    config = store.config if store is not None else _profile_config(home, db_path)
     if limit is not None:
         config = replace(config, dream_batch_size=int(limit))
     _register_auxiliary_task(ctx)  # a manual run may start from a context that never ran register()
@@ -812,18 +1001,21 @@ def run_dream(
         route_error = None
     except RouteUnavailable as exc:
         route, route_error = None, f"cannot resolve the route of auxiliary task {TASK_KEY!r}: {exc}"
-    dim = embedder.dim if embedder is not None else (_store_dim(config.db_path) or get_embedder(config.embedding_model).dim)
-    try:
-        store = open_store(config, dim)
-    except StoreBusyError as exc:
-        return DreamResult("refused", 1, str(exc), dry_run=dry_run, failures=[str(exc)])
+    owned = store is None
+    if store is None:
+        dim = embedder.dim if embedder is not None else (_store_dim(config.db_path) or get_embedder(config.embedding_model).dim)
+        try:
+            store = open_store(config, dim)
+        except StoreBusyError as exc:
+            return DreamResult("refused", 1, str(exc), dry_run=dry_run, failures=[str(exc)])
     try:
         return _run(
             store, ctx, config, embedder, route=route, route_error=route_error, mode=mode, dry_run=dry_run,
             timeout=timeout, retries=max(0, int(retries)),
         )
     finally:
-        store.close()
+        if owned:
+            store.close()
 
 
 def _call_model(ctx: Any, batch: Sequence[Mapping[str, Any]], *, timeout: float | None, retries: int) -> Any:
@@ -864,6 +1056,7 @@ def _run(
     started = _now()
     run_id = f"dr-{uuid.uuid4().hex[:12]}"
     before = _read_checkpoint(store.run)
+    run_revision = store.revision()  # what this run assumes; a later change makes its proposals stale
     intended = {"slot": TASK_KEY}
     if route is not None:
         intended.update(provider=route.provider, model=route.model)
@@ -875,7 +1068,7 @@ def _run(
             episodes=kwargs.pop("episodes", batch_ids), proposals=kwargs.pop("proposals", []),
             applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", []),
             failures=kwargs.pop("failures", []), after=kwargs.pop("after", None),
-            extra={**intended, **kwargs.pop("extra", {})},
+            extra={**intended, "revision": run_revision, **kwargs.pop("extra", {})},
         )
 
     refusal = route_error or (route.refusal() if route is not None else None)
@@ -933,7 +1126,7 @@ def _run(
             )
         every, valid, rejected = validate_proposals(getattr(result, "parsed", None), batch_ids)
         now = _now()
-        if any(p["kind"] == "fact" for p in valid) and embedder is None:
+        if any(p["kind"] in ("fact", "correction") for p in valid) and embedder is None:
             embedder = get_embedder(config.embedding_model)
         facts = [
             {
@@ -942,14 +1135,16 @@ def _run(
                 "vec": format_vector(embedder.embed_one(p["text"]), expected_dim=embedder.dim),
             }
             for p in valid
-            if p["kind"] == "fact" and embedder is not None
+            if p["kind"] in ("fact", "correction") and embedder is not None
         ]
         profiles = [{**p, "id": f"pp-{uuid.uuid4().hex[:12]}"} for p in valid if p["kind"] == "profile"]
-        after = None if dry_run else encode_checkpoint(batch[-1]["at"], batch[-1]["id"])
-        props = props_for("completed", proposals=every, rejected=rejected, after=after, extra=answered)
+        props = props_for("completed", proposals=every, rejected=rejected, extra=answered)
         if dry_run:
             facts, profiles = [], []
-        applied = _publish(store, props=props, batch_ids=batch_ids, facts=facts, profiles=profiles, now=now)
+        applied, rejected = _publish(
+            store, props=props, batch=batch, before=before, revision=run_revision, proposals=facts,
+            profiles=profiles, now=now, advance=not dry_run,
+        )
     except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
         message = f"{type(exc).__name__}: {exc}"
         reason = None
@@ -988,6 +1183,8 @@ def _run(
             except Exception:
                 _LOG.warning("relatedb dream: dedupe of new facts failed", exc_info=True)
     done = "Dry run: nothing applied." if dry_run else f"Processed {len(batch_ids)} episodes."
+    if not dry_run and any(r["reason"] == STALE_REVISION for r in rejected):
+        done += " Proposals made stale by a change during the run hold the checkpoint back; the next run re-evaluates them and the episodes from the first one they cite."
     fell_back = bool(answered.get("fellBack"))
     if fell_back:
         done += f" Hermes fell back from {route.model} to {answered['model']}."

@@ -1,6 +1,6 @@
 # ADR-0019: Scope visibility of the audit tools and reserved Dream Mode slots
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 - Amends: ADR-0013, ADR-0014
 - Relates to: #97, #74, ADR-0001

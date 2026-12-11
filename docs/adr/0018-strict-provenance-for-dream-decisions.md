@@ -1,6 +1,6 @@
 # ADR-0018: Strict provenance for Dream Mode project decisions
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 - Amends: ADR-0013
 - Relates to: #68, #91, #33, ADR-0001, ADR-0009
@@ -23,13 +23,10 @@ The scenarios in `tests/e2e/features/dream_strict_provenance.feature` (tagged `@
   - **reassign** stores the decision in a project the user chooses, which must be a valid scope (ADR-0013).
   - **reject** discards it; it is never recalled.
 - **Effect of approve and reassign.** The fact is written in the slot `dream/<project>/<topic>` and stamped from its source episode, as ADR-0013 defines, so a later decision in that slot closes the earlier one and the superseded text is not recalled. The held-back text never reached the store, so a decision not yet confirmed never supersedes a confirmed one. Every action is recorded in run history.
+- **Reassign may pick any valid scope.** The user may reassign a held-back decision to any valid scope (ADR-0013), not only the source episode's project or the project the model named.
+- **Aging out.** A pending held-back item is kept until a user acts, or until a newer item for the same slot (`dream/<project>/<topic>`) is confirmed (approved or reassigned into that slot). Confirming the newer item resolves the older pending one as superseded, and it is no longer offered for review. Run history records the resolution.
+- **Bulk approve.** A user may approve all pending items from one source episode in one action. Each item is approved as in the approve rule, so it is available only for items where the model named a project, and each approval is recorded in run history. The slot rule above applies in order, so a later item in the same slot supersedes an earlier one.
 - **Strict off after a held-back item exists.** Turning the setting off does not release pending items; they stay reviewable.
-
-## Open questions
-
-- Whether reassign may pick any project, or only the source episode's project or the project the model named. This ADR requires a valid scope and leaves the restriction open; the scenarios use only the no-project case, where the choice cannot be checked against the episode.
-- How a held-back item ages out: never, after a fixed time, or when a newer decision for the same slot is confirmed. Until this is decided items are kept until a user acts.
-- Whether the user can bulk approve items from one episode.
 
 ## Consequences
 

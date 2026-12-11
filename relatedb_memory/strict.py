@@ -267,15 +267,35 @@ def register_hooks(ctx: Any) -> bool:
 # -- guarantee -----------------------------------------------------------------
 
 
-class _SelfTestError(RuntimeError):
-    status_code = 503
+class _ProbeError(RuntimeError):
+    """A synthetic API error; ``status_code`` is None for errors without an HTTP status."""
+
+    def __init__(self, message: str, status_code: int | None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class _ProbeTimeout(TimeoutError):
+    """A synthetic timeout: no HTTP status, as a client-side timeout has none."""
+
+    status_code = None
+
+
+# Error classes the self-test classifies, each as (label, status code, error factory). A hook
+# registered before the guard can win for one class and not another, so every class is probed.
+_PROBES: tuple[tuple[str, int | None, Callable[[], BaseException]], ...] = (
+    ("429", 429, lambda: _ProbeError("relatedb strict route self-test", 429)),
+    ("timeout", None, lambda: _ProbeTimeout("relatedb strict route self-test")),
+    ("503", 503, lambda: _ProbeError("relatedb strict route self-test", 503)),
+)
 
 
 def self_test(route: SlotRoute, api: HermesApi | None = None) -> str | None:
     """Why the guard would not prevent a fallback for ``route``, or None when it would.
 
-    Sends nothing: it asks Hermes to classify a synthetic 503 inside a Dream scope,
-    exactly as a failing Dream call would, and requires ``should_fallback`` false.
+    Sends nothing: it asks Hermes to classify a synthetic 429, timeout and 503 inside a
+    Dream scope, exactly as a failing Dream call would, and requires ``should_fallback``
+    false for every one. Any verdict that allows fallback, or is missing, fails the test.
     """
     api = api if api is not None else hermes_api()
     if api is None:
@@ -285,18 +305,21 @@ def self_test(route: SlotRoute, api: HermesApi | None = None) -> str | None:
             return "Hermes runs in safe-worker mode, which loads no plugin hooks"
         if not api.has_hook(CLASSIFICATION_HOOK):
             return f"the {CLASSIFICATION_HOOK} guard is not registered with Hermes"
-        error = _SelfTestError("relatedb strict route self-test")
+        verdicts = []
         with dream_scope(route):
-            verdict = api.get_plugin_error_classification(
-                provider=route.provider, model=route.model, status_code=503,
-                error_type=type(error).__name__, error_message=str(error), error=error,
-            )
+            for label, status, make in _PROBES:
+                error = make()
+                verdicts.append((label, api.get_plugin_error_classification(
+                    provider=route.provider, model=route.model, status_code=status,
+                    error_type=type(error).__name__, error_message=str(error), error=error,
+                )))
     except Exception as exc:
         return f"the guard self-test failed: {type(exc).__name__}: {exc}"
-    if not isinstance(verdict, Mapping):
-        return f"Hermes returned no classification from the {CLASSIFICATION_HOOK} guard"
-    if verdict.get("should_fallback") is not False:
-        return f"another {CLASSIFICATION_HOOK} hook overrides the guard and allows fallback"
+    for label, verdict in verdicts:
+        if not isinstance(verdict, Mapping):
+            return f"Hermes returned no classification from the {CLASSIFICATION_HOOK} guard for a {label} error"
+        if verdict.get("should_fallback") is not False:
+            return f"another {CLASSIFICATION_HOOK} hook overrides the guard and allows fallback for a {label} error"
     return None
 
 

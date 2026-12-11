@@ -1,7 +1,7 @@
 # ADR-0012: Correction detection and revision-checked apply
 
-- Status: Proposed
-- Date: 2026-11-22
+- Status: Accepted
+- Date: 2026-12-11
 - Relates to: ADR-0001, ADR-0005
 
 ## Context

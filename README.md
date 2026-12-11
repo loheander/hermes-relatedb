@@ -1,3 +1,5 @@
+![hermes-relatedb — Bi-Temporal Graph Memory for AI Agents](docs/assets/hero.png)
+
 # hermes-relatedb
 
 Long-term memory for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that remembers how facts change: a bi-temporal graph in [Relate](https://relatedb.ai/) where nothing is overwritten and every fact links to what it replaced and where it was learned.

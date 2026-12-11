@@ -186,7 +186,7 @@ New sessions use the new memory. The first session downloads the embedding model
 
 ### Dependencies
 
-`hermes plugins install` installs `relate-db`, `fastembed` and `pyyaml` for you. `make install` (a checkout copied into your profiles) also runs `make deps`, which installs them into the Hermes venv (`$HERMES_HOME/hermes-agent/venv`, default `~/.hermes/hermes-agent/venv`) with `uv pip install` or `pip`. If that venv is not there it prints the exact command to run instead. Set `HERMES_PYTHON=/path/to/python` to point at another environment, or `INSTALL_DEPS=0` to skip. `make check-deps` fails when the venv cannot import them; a missing `fastembed` otherwise shows up as `ModuleNotFoundError` when the store opens.
+`hermes plugins install` installs `relate-db`, `fastembed` and `pyyaml` for you. `make install` (a checkout copied into your profiles) copies the plugin and then runs `make deps`, which runs `hermes plugins enable relatedb-memory`: Hermes resolves the plugin's `python_dependencies` into its own managed environment when it enables a plugin. Restart a running gateway afterwards (`hermes gateway restart`), because a running process keeps its old environment. Set `HERMES_PYTHON=/path/to/python` to install into one specific interpreter with `uv pip install` or `pip` instead, or `INSTALL_DEPS=0` to skip. `make check-deps` fails when Hermes reports unsatisfied requirements (`hermes plugins doctor`), or with `HERMES_PYTHON` set, when that interpreter cannot import them. Do not point other tools at the same store with an older `relate-db`: 1.6 upgrades the store in place and 1.0.x cannot read it afterwards.
 
 ### Update or remove
 

@@ -266,7 +266,7 @@ dev = [
 requires-dist = [
     { name = "fastembed", specifier = ">=0.4.0,<1" },
     { name = "pyyaml", specifier = ">=6.0.1,<7" },
-    { name = "relate-db", specifier = ">=1.0.1,<2" },
+    { name = "relate-db", specifier = ">=1.6.0,<2" },
 ]
 
 [package.metadata.requires-dev]

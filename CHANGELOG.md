@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `make install` installs the dependencies the way Hermes does: it copies the plugin, then runs `hermes plugins enable relatedb-memory`, which resolves them into Hermes's managed environment. It used to install into `~/.hermes/hermes-agent/venv`, which Hermes v1.0.0 no longer uses to run plugins. `HERMES_PYTHON` still installs into a chosen interpreter, and `make check-deps` now reads `hermes plugins doctor`. Restart a running gateway afterwards.
+- Raised the `relate-db` floor from 1.0.1 to 1.6.0 (`plugin.yaml`, `pyproject.toml`, `make deps`). Opening a store with 1.6 upgrades its lock markers in place, after which relate-db 1.0.x cannot read it ("ambiguous legacy storage role"), so an older relate-db in the Hermes environment could no longer open a store that 1.6 had touched.
+
 ### Fixed
 
 - Dream Mode's idle tasks now run on Hermes v1.0.0 (#121). Hermes hands a memory provider a collector as `ctx` that forwards only `register_*` calls, so `ctx.llm` raised `AttributeError`; the plugin now takes `llm` from the real plugin context behind the collector (`ctx._plugin_context().llm`) when `ctx` has none. Hermes also accepts only `text` and `image` input blocks, so the consolidation, scoped, observation and pattern calls now send one `text` block per item holding the item as JSON (`id`, `type`, `text`, ...) instead of `episode`, `fact`, `observation`, `pattern` and `statement` blocks. The model's answer is parsed as before. New tests drive the three passes through a Hermes v1.0.0-style context. Not covered here: Hermes's per-plugin `plugins.entries.<plugin_id>.llm.*` gate on model and provider overrides.

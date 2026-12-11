@@ -27,15 +27,20 @@ The scenarios in `tests/e2e/features/dream_scoped_context.feature` (tagged `@pen
 
 **Context size budget.** The maintained context per scope (`provider.dream_context()`) is capped at `dream_context_chars` (`RELATEDB_DREAM_CONTEXT_CHARS`, default 2000). Over budget, the oldest and least recently recalled entries are dropped from the context; the facts themselves stay in the store.
 
+**Scope source.** Hermes v1.0.0 passes no `project` to `initialize`. It passes `agent_workspace`, whose meaning is not documented. The plugin therefore takes the session scope only from explicit configuration: the `project=` argument when a caller supplies it, otherwise `RELATEDB_PROJECT` (also settable per profile). `agent_workspace` is not used to choose a scope. With no configured scope the session is unscoped. The lookup order is one function, so a later source (for example a project inferred from the workspace and confirmed by the user) can be added without changing the rest of the design. A more intuitive source is a recognised follow-up; it needs the trusted metadata that #68 depends on.
+
+**Moving a decision.** A user can correct a decision's scope with a CLI command, not an agent tool, so the model cannot re-scope its own proposals. The command closes the decision in its old slot and writes the same text in the new slot as a user-originated fact. The earlier slot stays readable through `relatedb_as_of`. The command is a follow-up and is not part of the first implementation.
+
+**Budget unit.** `dream_context_chars` counts Unicode characters (code points) of the context text.
+
+**`USER.md` deduplication.** A proposal is a duplicate of an existing `USER.md` entry only when the two texts are equal after Unicode normalisation (NFC), case folding and whitespace collapsing. Near-duplicates are shown to the user, who approves or rejects them.
+
 **Config.** `dream` (`RELATEDB_DREAM`) turns the feature on or off. Off means no idle task, no model call, and recall identical to Phase 1.
 
 ## Open questions
 
-- Can the user correct a scope after the fact (move a decision to another project), and through which surface (CLI, tool, or editing the proposal)?
-- Is `project=` metadata available from Hermes at `initialize`, or must scope be inferred from the working directory? This matters most for the strict provenance mode in #68, which needs trusted metadata to validate scope against.
-- Should the default budget count characters or tokens?
+- Which more intuitive scope source should follow `RELATEDB_PROJECT`, for example one inferred from the workspace and confirmed by the user? It depends on the trusted metadata of #68.
 - Validating the model's scope against trusted episode metadata, with held-back decisions and review, is tracked in #68 (strict provenance mode for project scope).
-- Are `USER.md` proposals deduplicated against facts already in `USER.md`, and by what comparison?
 
 ## Consequences
 

@@ -476,6 +476,29 @@ def test_a_rolled_back_pattern_run_never_prints_no_confirmed_decision(provider, 
     assert "No confirmed decision" not in provider.prefetch(TEXT)
 
 
+def test_a_failing_support_refresh_is_recorded_as_a_failed_run_and_changes_nothing(provider, ctx, monkeypatch):
+    ids = _seed(provider, 3)
+    _pass(provider, ctx, [_p(ids)])
+    before = provider.store.run("MATCH (f:Fact) RETURN f.id AS id, f.support AS s, f.closedAt AS c ORDER BY id")
+    runs = provider.store.run("MATCH (r:DreamRun) RETURN count(r) AS n")[0]["n"]
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("refresh broke")
+
+    monkeypatch.setattr(patterns, "_refresh_support", boom)
+    ctx.llm.script({"patterns": [], "retire": []})
+    calls = len(ctx.llm.calls)
+    out = patterns.run_pattern_pass(ctx, provider)
+    assert out["outcome"] == "failed" and "refresh broke" in out["message"] and out["applied"] == []
+    assert len(ctx.llm.calls) == calls
+    rows = provider.store.run(
+        "MATCH (r:DreamRun {id: $id}) RETURN r.outcome AS o, r.mode AS m, r.failures AS f", id=out["run_id"]
+    )
+    assert rows and rows[0]["o"] == "failed" and rows[0]["m"] == "patterns" and "refresh broke" in str(rows[0]["f"])
+    assert provider.store.run("MATCH (r:DreamRun) RETURN count(r) AS n")[0]["n"] == runs + 1
+    assert provider.store.run("MATCH (f:Fact) RETURN f.id AS id, f.support AS s, f.closedAt AS c ORDER BY id") == before
+
+
 def test_a_pattern_is_not_derived_from_again_by_the_observation_pass(provider, ctx):
     ids = _seed(provider, 3)
     _pass(provider, ctx, [_p(ids)])

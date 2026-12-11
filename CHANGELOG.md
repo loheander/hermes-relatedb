@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A pattern pass whose support refresh raises now records a `failed` `DreamRun` with the error and applies nothing, instead of escaping with no record (#99, ADR-0009).
 - Approving a `USER.md` proposal no longer risks losing an update: `scoped.append_user_md` now reads, modifies and replaces the file under an exclusive lock on `USER.md.lock` and compares the file again just before the atomic replace. When a writer that does not take the lock changed it meanwhile, the append is redone once on the fresh content; if it changed again, `UserMdConflict` is raised, nothing is written and `approve_dream_proposal` leaves the proposal pending with the message "USER.md changed while it was being updated; nothing was written, try again" (#87).
 
 ### Changed

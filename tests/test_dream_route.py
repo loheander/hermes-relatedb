@@ -92,6 +92,22 @@ def test_hermes_private_helpers_are_read_without_a_call(hermes_helpers):
     assert route.fallback_chain == (("fallback-cloud", "fallback-paid"),)
 
 
+def test_custom_label_keeps_the_configured_provider_visible(hermes_helpers):
+    """Hermes resolves a slot with a base_url to ``custom``; the status keeps what config.yaml says (#122)."""
+    cfg = {"provider": "openrouter", "model": "m", "base_url": "https://openrouter.ai/api/v1"}
+    hermes_helpers._get_auxiliary_task_config = lambda task: cfg
+    hermes_helpers._resolve_task_provider_model = lambda task: ("custom", "m", "https://openrouter.ai/api/v1", None, None)
+    view = resolve_route(None).describe()
+    assert view["provider"] == "custom" and view["configured_provider"] == "openrouter"
+    assert "openrouter" in view["provider_note"]
+
+
+def test_a_plain_provider_has_no_custom_note(hermes_helpers):
+    hermes_helpers._get_auxiliary_task_config = lambda task: {"provider": "dream-cloud", "model": "m"}
+    hermes_helpers._resolve_task_provider_model = lambda task: ("dream-cloud", "m", None, None, None)
+    assert "configured_provider" not in resolve_route(None).describe()
+
+
 def test_moved_hermes_helpers_refuse(hermes_helpers):
     with pytest.raises(RouteUnavailable, match="v0.23.6"):
         resolve_route(None)

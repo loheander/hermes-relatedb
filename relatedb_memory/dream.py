@@ -78,6 +78,17 @@ _LOG = logging.getLogger(__name__)
 
 TASK_KEY = "relatedb_consolidation"  # the same key as ``route.TASK_KEY``
 IDLE_TASK_NAME = "relatedb-dream"
+IDLE_DRY_RUN_ENV = "RELATEDB_DREAM_DRY_RUN"
+
+
+def idle_dry_run() -> bool:
+    """Whether the idle tasks run as a dry run (#122): ``RELATEDB_DREAM_DRY_RUN`` set to 1, true, yes or on.
+
+    A dry run calls the model and records a ``(:DreamRun)`` with ``dryRun`` true, and writes no fact,
+    observation, profile proposal, held-back item or checkpoint. It is read at each run, so it can be
+    switched without a restart of the plugin, though the host environment must carry it.
+    """
+    return os.environ.get(IDLE_DRY_RUN_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 #: The second idle task, registered only when ``dream_patterns`` is on (ADR-0014).
 PATTERN_IDLE_TASK_NAME = "relatedb-dream-patterns"
 SCHEMA_NAME = "relatedb_dream_proposals"
@@ -747,6 +758,7 @@ def derive_observations(
     route_check: bool = False,
     only_new: bool = False,
     run_extra: Mapping[str, Any] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Derive typed, source-linked observations from captured episodes (ADR-0011).
 
@@ -770,7 +782,9 @@ def derive_observations(
     scheduled pass advances instead of re-reading the oldest batch every time.
     ``store`` is a store the caller already holds, normally the provider's: the run writes through
     it, opens no handle of its own and leaves it open (single writer, ADR-0012). ``run_extra`` adds
-    properties to the DreamRun, such as the ``task`` tag.
+    properties to the DreamRun, such as the ``task`` tag. With ``dry_run`` the model is called and the
+    DreamRun is recorded with ``dryRun`` true, but no observation is written and no episode is marked
+    processed; ``created`` then lists the ids that would be created (#122).
     """
     config = store.config if store is not None else _profile_config(home, db_path)
     if limit is not None:
@@ -802,7 +816,7 @@ def derive_observations(
     try:
         def props_for(outcome: str, **kwargs: Any) -> dict[str, Any]:
             return _run_props(
-                run_id=run_id, started=started, mode=OBSERVATION_RUN_MODE, dry_run=False, outcome=outcome,
+                run_id=run_id, started=started, mode=OBSERVATION_RUN_MODE, dry_run=dry_run, outcome=outcome,
                 before=None, after=None, episodes=batch_ids, proposals=kwargs.pop("proposals", every),
                 applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", rejected),
                 failures=kwargs.pop("failures", []),
@@ -866,7 +880,9 @@ def derive_observations(
             ):
                 raise ValueError("model answer is not an object with a single 'observations' list")
             every.extend(item if isinstance(item, dict) else {"value": repr(item)} for item in parsed["observations"])
-            created, unchanged = _store_observations(store, config, embedder, props_for, every, rejected, answered)
+            created, unchanged = _store_observations(
+                store, config, embedder, props_for, every, rejected, answered, dry_run=dry_run
+            )
         except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
             message = f"{type(exc).__name__}: {exc}"
             reason = _strict.ROUTE_VIOLATED if isinstance(exc, _strict.RouteViolation) else None
@@ -879,14 +895,14 @@ def derive_observations(
             except Exception:
                 _LOG.warning("relatedb dream run %s: could not record the failure", run_id, exc_info=True)
             return outcome("failed", error=message, **({"reason": reason} if reason else {}))
-        if config.dedupe and created:
+        if config.dedupe and created and not dry_run:
             try:
                 store.dedupe_facts(config.dedupe_threshold, fact_ids=created)
             except Exception:
                 _LOG.warning("relatedb dream: dedupe of new observations failed", exc_info=True)
         return {
             "created": created, "rejected": rejected, "unchanged": unchanged, "run_id": run_id,
-            "outcome": "completed",
+            "outcome": "completed", "dry_run": dry_run,
         }
     finally:
         if owned:
@@ -901,6 +917,7 @@ def _store_observations(
     every: Sequence[Any],
     rejected: list[dict[str, Any]],
     answered: Mapping[str, Any],
+    dry_run: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Validate each proposal, then write the valid ones and the ``DreamRun`` in one transaction."""
     shaped: list[tuple[Any, str | None]] = [(raw, _observation_shape_error(raw)) for raw in every]
@@ -939,13 +956,17 @@ def _store_observations(
     ]
     applied = [
         {"kind": o["kind"], "speaker": o["speaker"], "text": o["text"], "derived_from": o["sources"],
-         "observation_id": o["id"], "support": len(o["episodes"]), "result": "created"}
+         "observation_id": o["id"], "support": len(o["episodes"]),
+         "result": "would_create" if dry_run else "created"}
         for o in prepared
     ] + [{**u["proposal"], "result": "unchanged"} for u in unchanged]
     props = props_for("completed", applied=applied, extra=answered)
-    run_op = _write_run_op(props, json.loads(props["episodes"]))
+    run_op = _write_run_op(props, [] if dry_run else json.loads(props["episodes"]))
 
     def _op(conn: Any) -> None:
+        if dry_run:
+            run_op(conn)
+            return
         for o in prepared:
             store.observation_write_op(
                 observation_id=o["id"], text=o["text"], kind=o["kind"], speaker=o["speaker"],
@@ -1469,9 +1490,9 @@ def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None
                 return "Dream Mode waits for the memory provider to be initialized."
             from . import scoped
 
-            outcome = scoped.run_scoped_pass(ctx, provider)
+            outcome = scoped.run_scoped_pass(ctx, provider, dry_run=idle_dry_run())
             return f"{outcome['outcome']}: {outcome['message']}"
-        result = run_dream(ctx, mode="scheduled", embedder=embedder)
+        result = run_dream(ctx, mode="scheduled", embedder=embedder, dry_run=idle_dry_run())
         return f"{result.outcome}: {result.message}"
 
     ctx.register_idle_task(
@@ -1495,6 +1516,8 @@ def _register_pattern_task(ctx: Any, provider: Any, config: _config.RelateDBConf
             return "Pattern inference is off."
         if provider.active_config() is None:
             return "Pattern inference waits for the memory provider to be initialized."
+        if idle_dry_run():  # the pattern pass has no dry run: skip it rather than write under a dry-run switch
+            return f"skipped: {IDLE_DRY_RUN_ENV} is set and the pattern pass has no dry run."
         from . import patterns
 
         outcome = patterns.run_pattern_pass(ctx, provider)
@@ -1523,7 +1546,7 @@ def _register_maintenance_task(ctx: Any, provider: Any, config: _config.RelateDB
             return "Dream maintenance is off."
         if provider.active_config() is None:
             return "Dream maintenance waits for the memory provider to be initialized."
-        outcome = maintenance.run_maintenance_pass(ctx, provider)
+        outcome = maintenance.run_maintenance_pass(ctx, provider, dry_run=idle_dry_run())
         return f"{outcome['outcome']}: {outcome['message']}"
 
     ctx.register_idle_task(

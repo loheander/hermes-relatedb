@@ -146,3 +146,135 @@ def test_pattern_pass_on_hermes_v1(provider, ctx):
     out = patterns.run_pattern_pass(ctx, provider)
     assert out["outcome"] == "completed", out
     assert _ids(ctx) == ["o1", "o2", "o3"]
+
+
+# -- both idle tasks end to end, and the dry run (#122) --------------------------------------------
+
+SCOPED = "relatedb-dream"
+MAINTENANCE = "relatedb-dream-maintenance"
+OBSERVATION = {
+    "observations": [
+        {"kind": "statement", "speaker": "user", "text": "Likes neovim", "derived_from": ["ep-1"]},
+    ]
+}
+DECISION = {"observations": [{"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"}]}
+CORRECTION = {
+    "proposals": [
+        {"kind": "correction", "text": "Uses neovim", "source_episodes": ["ep-1"], "corrects": ["f0"], "certainty": "clear"},
+    ]
+}
+
+
+def _seed(provider):
+    _episode(provider, "ep-1", "I switched to neovim")
+    provider.store.record_fact(
+        fact_id="f0", text="Uses vim", slot="prefs/editor", valid_from=T0, recorded_at=T0, episode_id="ep-1",
+        embedding=provider.embedder.embed_one("Uses vim"),
+    )
+
+
+def _snapshot(provider):
+    run = provider.store.run
+    return {
+        "facts": run("MATCH (f:Fact) RETURN f.id AS id, f.text AS text, f.validTo AS vt ORDER BY f.id"),
+        "held": run("MATCH (h:HeldBack) RETURN h.id AS id"),
+        "proposals": run("MATCH (p:ProfileProposal) RETURN p.id AS id"),
+        # The scoped and observation passes read PROCESSED as their checkpoint; the lifecycle uses the property.
+        "processed": run(
+            "MATCH (r:DreamRun)-[:PROCESSED]->(ep:Episode) WHERE r.mode <> 'maintenance' RETURN ep.id AS id"
+        ),
+        "checkpoints": run("MATCH (r:DreamRun) WHERE r.checkpoint IS NOT NULL RETURN r.id AS id"),
+    }
+
+
+def _runs(provider):
+    return provider.store.run("MATCH (r:DreamRun) RETURN r.mode AS mode, r.dryRun AS dry, r.outcome AS outcome ORDER BY r.mode")
+
+
+def test_idle_dry_run_switch(monkeypatch):
+    from relatedb_memory import dream
+
+    monkeypatch.delenv("RELATEDB_DREAM_DRY_RUN", raising=False)
+    assert dream.idle_dry_run() is False
+    for value in ("1", "true", "YES", "on"):
+        monkeypatch.setenv("RELATEDB_DREAM_DRY_RUN", value)
+        assert dream.idle_dry_run() is True
+    monkeypatch.setenv("RELATEDB_DREAM_DRY_RUN", "0")
+    assert dream.idle_dry_run() is False
+
+
+def test_both_idle_tasks_write_on_hermes_v1(provider, ctx, monkeypatch):
+    from relatedb_memory import dream
+
+    monkeypatch.delenv("RELATEDB_DREAM_DRY_RUN", raising=False)
+    _seed(provider)
+    dream.register(ctx, provider)
+    ctx.script(DECISION)
+    assert ctx.real.fire_idle_task(SCOPED).startswith("completed")
+    ctx.script(OBSERVATION)
+    ctx.script(CORRECTION)
+    assert ctx.real.fire_idle_task(MAINTENANCE).startswith("completed")
+    texts = {r["text"] for r in _snapshot(provider)["facts"]}
+    assert {"Use PG", "Likes neovim", "Uses neovim"} <= texts
+
+
+def test_both_idle_tasks_dry_run_on_hermes_v1_write_nothing(provider, ctx, monkeypatch):
+    from relatedb_memory import dream
+
+    monkeypatch.setenv("RELATEDB_DREAM_DRY_RUN", "1")
+    _seed(provider)
+    before = _snapshot(provider)
+    dream.register(ctx, provider)
+    ctx.script(DECISION)
+    scoped_report = ctx.real.fire_idle_task(SCOPED)
+    ctx.script(OBSERVATION)
+    ctx.script(CORRECTION)
+    maintenance_report = ctx.real.fire_idle_task(MAINTENANCE)
+    assert scoped_report.startswith("completed") and "wrote nothing" in scoped_report
+    assert maintenance_report.startswith("completed")
+    assert _snapshot(provider) == before  # no fact, observation, proposal, held-back item or checkpoint
+    runs = _runs(provider)
+    assert len(runs) == 3 and all(r["dry"] is True for r in runs), runs
+    assert [r["mode"] for r in runs] == ["maintenance", "observations", "scoped"]
+    assert ctx.strict.blocks, "the model was called through the Hermes v1 llm"
+    # The dry run did not move the checkpoint, so a real pass reads the same episode again.
+    monkeypatch.delenv("RELATEDB_DREAM_DRY_RUN")
+    ctx.script(DECISION)
+    assert ctx.real.fire_idle_task(SCOPED).startswith("completed")
+    assert "Use PG" in {r["text"] for r in _snapshot(provider)["facts"]}
+
+
+def test_dry_run_scoped_pass_reports_what_would_be_proposed(provider, ctx):
+    _episode(provider, "ep-1", "We chose Postgres")
+    ctx.script(DECISION)
+    out = scoped.run_scoped_pass(ctx, provider, dry_run=True)
+    assert out["dry_run"] is True
+    assert [a["result"] for a in out["applied"]] == ["would_create"]
+    assert _snapshot(provider)["facts"] == []
+
+
+def test_cli_dry_run_builds_the_context_when_the_host_passes_none(provider, ctx, monkeypatch, capsys):
+    import cli
+
+    _episode(provider, "ep-1", "We chose Postgres")
+    ctx.script({"proposals": []})
+
+    class RealPluginContext:  # what ``_ProviderCollector._plugin_context()`` builds: the full surface, with ``llm``
+        llm = ctx.strict
+
+        def __getattr__(self, attr):
+            return getattr(ctx, attr)
+
+    monkeypatch.setattr(cli, "_hermes_context", lambda: RealPluginContext())
+    code = cli.main(["dream", "--dry-run"], provider=provider)  # no ctx, as `hermes relatedb-memory dream` gets
+    assert code == 0, capsys.readouterr()
+    assert _snapshot(provider)["facts"] == []
+    assert [r["dry"] for r in _runs(provider)] == [True]
+
+
+def test_cli_dream_fails_with_guidance_when_no_context_can_be_built(provider, monkeypatch, capsys):
+    import cli
+
+    monkeypatch.setattr(cli, "_hermes_context", lambda: None)
+    assert cli.main(["dream", "--dry-run"], provider=provider) == 1
+    assert "RELATEDB_DREAM_DRY_RUN" in capsys.readouterr().err

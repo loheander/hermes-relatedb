@@ -44,7 +44,9 @@ def enabled(config: Any) -> bool:
     )
 
 
-def derive_observations_step(ctx: Any, provider: Any, *, timeout: float | None = None) -> StepResult:
+def derive_observations_step(
+    ctx: Any, provider: Any, *, timeout: float | None = None, dry_run: bool = False
+) -> StepResult:
     """Step 1: derive typed observations (ADR-0011) through the provider's store.
 
     Calls ``dream.derive_observations`` with the route check on, so the ADR-0010 refusal and, with
@@ -55,7 +57,7 @@ def derive_observations_step(ctx: Any, provider: Any, *, timeout: float | None =
     """
     result = _dream.derive_observations(
         ctx, embedder=provider.embedder, store=provider.store, timeout=timeout, route_check=True, only_new=True,
-        run_extra={"task": MAINTENANCE_TASK_NAME},
+        run_extra={"task": MAINTENANCE_TASK_NAME}, dry_run=dry_run,
     )
     step: StepResult = {
         "step": STEP_OBSERVATIONS, "status": result["outcome"], "run_id": result["run_id"],
@@ -95,13 +97,15 @@ def run_maintenance_pass(
     *,
     timeout: float | None = None,
     observations: Callable[[Any, Any], StepResult] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """One maintenance pass through ``provider``'s store; never raises for an expected failure.
 
     Returns ``{"outcome", "run_id", "steps", "message", ...}``. ``outcome`` is ``completed`` when no
     step failed or was refused, ``failed`` when one failed, ``refused`` when the route check refused
     the proposals step, ``skipped`` when nothing was run (all steps off or nothing new).
-    ``observations`` overrides the step 1 seam, for #101 and tests.
+    ``observations`` overrides the step 1 seam, for #101 and tests. With ``dry_run`` both steps call the
+    model and record a DreamRun with ``dryRun`` true but write no observation, fact or checkpoint (#122).
     """
     config = provider.config
     steps: list[StepResult] = []
@@ -109,7 +113,7 @@ def run_maintenance_pass(
 
     if config.dream_maintenance_observations:
         try:
-            step1 = (observations or (lambda c, p: derive_observations_step(c, p, timeout=timeout)))(ctx, provider)
+            step1 = (observations or (lambda c, p: derive_observations_step(c, p, timeout=timeout, dry_run=dry_run)))(ctx, provider)
             steps.append(step1)
             stale = step1.get("status") in ("failed", "refused")
         except Exception as exc:
@@ -128,13 +132,13 @@ def run_maintenance_pass(
         apply = bool(config.dream_maintenance_apply)
         try:
             result = _dream.run_dream(
-                ctx, mode=MAINTENANCE_RUN_MODE, dry_run=not apply, embedder=provider.embedder,
+                ctx, mode=MAINTENANCE_RUN_MODE, dry_run=dry_run or not apply, embedder=provider.embedder,
                 store=provider.store, timeout=timeout,
                 run_extra={"task": MAINTENANCE_TASK_NAME, **({"observationsStale": True} if stale else {})},
             )
             step: StepResult = {
                 "step": STEP_PROPOSALS, "status": result.outcome, "run_id": result.run_id, "applied": result.applied,
-                "rejected": result.rejected, "proposals": result.proposals, "apply": apply,
+                "rejected": result.rejected, "proposals": result.proposals, "apply": apply and not dry_run,
                 "observations_stale": stale,
             }
             if result.reason:

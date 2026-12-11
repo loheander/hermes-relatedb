@@ -237,6 +237,30 @@ def _cmd_cypher(args: argparse.Namespace) -> int:
     return 0
 
 
+NO_CONTEXT_MESSAGE = (
+    "The dream command needs the Hermes plugin context, and this Hermes does not hand one to the CLI. "
+    "Run it with the Hermes Python environment (the one that runs `hermes`) so the context can be built, "
+    "or set RELATEDB_DREAM_DRY_RUN=1 and let the idle tasks do a dry run inside a session."
+)
+
+
+def _hermes_context(plugin_name: str = "relatedb-memory") -> Any:
+    """A real Hermes ``PluginContext`` for a CLI run, or ``None`` when this Hermes cannot give one.
+
+    Hermes v1.0.0 passes the CLI handler only the parsed ``args``. The context the memory loader builds
+    for a provider (``plugins.memory._ProviderCollector``) is the same one that backs ``ctx.llm`` in a
+    session, so it is built here directly. Its plugin id is ``plugin_name``, the plugin directory name
+    (``relatedb-memory``), which is the id the ``plugins.entries.<id>.llm`` gate reads (#122).
+    """
+    try:
+        from plugins.memory import _ProviderCollector  # type: ignore[import-not-found]
+
+        context = _ProviderCollector(plugin_name, register_skills=False)._plugin_context()
+    except Exception:
+        return None
+    return context if hasattr(context, "llm") else None
+
+
 def _cmd_dream(args: argparse.Namespace) -> int:
     from relatedb_memory import dream
 
@@ -253,7 +277,9 @@ def _cmd_dream(args: argparse.Namespace) -> int:
     if args.rollback:
         return _rollback_dream(args)
     if ctx is None or not hasattr(ctx, "llm"):
-        print("The dream command needs the Hermes plugin context, which this invocation does not have.", file=sys.stderr)
+        ctx = _hermes_context()
+    if ctx is None:
+        print(NO_CONTEXT_MESSAGE, file=sys.stderr)
         return 1
     provider = getattr(args, "_provider", None)
     embedder = getattr(args, "_embedder", None)

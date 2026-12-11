@@ -61,6 +61,7 @@ class SlotRoute:
     timeout: float | None = None
     fallback_chain: tuple[tuple[str, str], ...] = ()
     source: str = ""
+    configured_provider: str = ""  # the ``provider`` written in config.yaml when Hermes resolves it to ``custom`` (#122)
 
     def refusal(self) -> str | None:
         """The reason this route must not be used, or None when it is fully chosen."""
@@ -85,6 +86,12 @@ class SlotRoute:
             "model": self.model,
             "fallback_chain": [{"provider": p, "model": m} for p, m in self.fallback_chain],
         }
+        if self.configured_provider:
+            view["configured_provider"] = self.configured_provider
+            view["provider_note"] = (
+                f"Hermes reports provider 'custom' because the slot sets base_url; the configured provider "
+                f"{self.configured_provider!r} and its base_url are kept."
+            )
         if reason is not None:
             view["message"] = f"{reason[:1].upper()}{reason[1:]}. {HOW_TO_SET}"
         else:
@@ -164,6 +171,11 @@ def _from_hermes(key: str) -> SlotRoute | None:
     cfg = get_config(key) or {}
     provider, model, base_url, api_key, _mode = resolve(key)
     has_key_source = bool(_text(cfg.get("api_key")) or _text(cfg.get("key_env")) or _text(cfg.get("api_key_env")))
+    configured = _text(cfg.get("provider"))
+    relabelled = (
+        _text(provider).lower() == "custom" and not _is_auto(configured) and configured.lower() != "custom"
+        and not configured.lower().startswith("custom:")
+    )
     return SlotRoute(
         slot=key,
         provider=_text(provider) or "auto",
@@ -173,6 +185,7 @@ def _from_hermes(key: str) -> SlotRoute | None:
         timeout=_timeout(cfg.get("timeout")),
         fallback_chain=_chain(cfg.get("fallback_chain")),
         source="hermes",
+        configured_provider=configured if relabelled else "",
     )
 
 

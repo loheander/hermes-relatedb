@@ -600,6 +600,7 @@ class RelateDBMemoryProvider(_Base):
         now = _utc_now_iso()
         uid = uuid.uuid4().hex[:12]
         combined = f"User: {user_content}\nAssistant: {assistant_content}".strip()
+        scope = self._scope
 
         def _worker() -> None:
             _ = store.active_slots()
@@ -609,6 +610,7 @@ class RelateDBMemoryProvider(_Base):
                 kind="message",
                 at=now,
                 text=combined,
+                project=scope,
             )
             store.record_fact(
                 fact_id=f"f-{uid}",
@@ -695,6 +697,7 @@ class RelateDBMemoryProvider(_Base):
             kind="memory_write",
             at=now,
             text=f"{action} {slot}: {content}".strip(),
+            project=self._scope,
         )
         if normalized_action == "remove":
             if old_slot is None:
@@ -770,6 +773,7 @@ class RelateDBMemoryProvider(_Base):
             kind="pre_compress",
             at=now,
             text=summary,
+            project=self._scope,
         )
         vec = embedder.embed_one(summary) if embedder is not None else None
         store.record_fact(
@@ -815,6 +819,7 @@ class RelateDBMemoryProvider(_Base):
             at=now,
             text=f"Task: {task}\nResult: {result}",
             mentions=mentions,
+            project=self._scope,
         )
 
     def shutdown(self) -> None:
@@ -854,6 +859,7 @@ class RelateDBMemoryProvider(_Base):
                 at=now,
                 text=text,
                 mentions=about,
+                project=self._scope,
             )
             vec = embedder.embed_one(text) if embedder is not None else None
             store.record_fact(
@@ -880,7 +886,8 @@ class RelateDBMemoryProvider(_Base):
             ep_id = f"ep-corr-{uid}"
             fact_id = f"f-corr-{uid}"
             store.record_episode(
-                episode_id=ep_id, session=active_session, kind="tool_call", at=now, text=f"Correction of {slot}: {text}"
+                episode_id=ep_id, session=active_session, kind="tool_call", at=now, text=f"Correction of {slot}: {text}",
+                project=self._scope,
             )
             vec = embedder.embed_one(text) if embedder is not None else None
             store.record_fact(

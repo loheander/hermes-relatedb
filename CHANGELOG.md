@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Failing e2e scenarios (`@pending_68`, strict xfail) in `tests/e2e/features/dream_strict_provenance.feature` and Proposed ADR-0018 (amends ADR-0013) for opt-in strict provenance of Dream Mode project decisions: `dream_strict_provenance`, held-back `scope_unverified` items and approve, reassign and reject review actions. Tests and docs only; no behavior change (#91).
+- Each captured episode records the session's project as `Episode.project` when one is configured (`initialize(project=)` or `RELATEDB_PROJECT`, never `agent_workspace`); an unscoped session stores none, and episodes captured earlier read as having no project. The memory schema contract gains the property by extension; capture and recall are otherwise unchanged (#90, ADR-0013).
 - Failing e2e scenarios (`@pending_55`, strict xfail) in `tests/e2e/features/dream_run_lifecycle.feature` and Proposed ADR-0009 for the Dream Mode run lifecycle, checkpoint and `DreamRun` record, including interrupted publication (all or nothing) and a busy store refusing a second run. Tests and docs only; no behavior change (#55).
 - Shared Dream Mode e2e harness in `tests/e2e/dream_support.py`: a fake Hermes plugin context (scripted `ctx.llm.complete_structured`, idle-task and auxiliary-task registries, injectable clock) checked against Hermes v0.23.2, plus a generic `@pending_<n>` strict-xfail rule in `tests/e2e/conftest.py`. Test-only; no plugin behavior changes (#54).
 - Failing e2e scenarios (`@pending_57`, strict xfail) and ADR-0011 (Proposed) for typed, source-linked observation derivation in Dream Mode. Test and documentation only; no plugin behavior changes (#57).
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A pattern pass whose support refresh raises now records a `failed` `DreamRun` with the error and applies nothing, instead of escaping with no record (#99, ADR-0009).
 - Approving a `USER.md` proposal no longer risks losing an update: `scoped.append_user_md` now reads, modifies and replaces the file under an exclusive lock on `USER.md.lock` and compares the file again just before the atomic replace. When a writer that does not take the lock changed it meanwhile, the append is redone once on the fresh content; if it changed again, `UserMdConflict` is raised, nothing is written and `approve_dream_proposal` leaves the proposal pending with the message "USER.md changed while it was being updated; nothing was written, try again" (#87).
 
 ### Changed
@@ -38,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Recall for a scoped session now filters decisions and patterns by scope before the candidate pool size cap: the vector search widens until the pool holds enough facts visible in the session's scope, so facts of other scopes no longer crowd out its own. A store without decisions or patterns searches once, as before (#85).
 - Scoped Dream decisions: re-reading a held-back batch that holds two decisions for one slot no longer closes the later decision; a decision an earlier read already wrote is reported `unchanged`, so the slot keeps exactly one open fact and further reads change nothing. Pattern inference is not affected (#86).
+- Scoped Dream decisions: re-reading a held-back batch that grew a newer episode no longer closes the later decision. A decision is matched to an earlier write by slot, text and a source episode still in the batch, not by id, so the slot keeps exactly one open fact in either read order, further reads change nothing, and a rolled-back fact stays closed (#95).
 - Stores written by relate-db before 1.6 migrate automatically. The provider already adopted the new lock markers when it opened the store at startup; the read-only paths (`status`, `verify`, `dedupe`, `cypher`, `dream --status` and `tools/migrate_embeddings.py --dry-run`) now do the same before reading, through `relatedb_memory.storage.connect_read_only`. If an older plugin version still holds the store open, they stop with a message to restart Hermes and leave the store untouched.
 
 ## [1.3.0] - 2026-11-20

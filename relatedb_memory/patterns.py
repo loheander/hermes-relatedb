@@ -400,7 +400,7 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
         _strict.register_hooks(ctx)
     started = _dream._now()
     run_id = f"dr-{uuid.uuid4().hex[:12]}"
-    refreshed = _refresh_support(store, config.dream_pattern_min_episodes, started)
+    refreshed: list[dict[str, Any]] = []
     revision = store.revision()
     route, refusal = _dream.pass_route(ctx, strict)
     every: list[Any] = []
@@ -420,6 +420,17 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
     def result(outcome: str, message: str, **extra: Any) -> dict[str, Any]:
         return {"outcome": outcome, "run_id": run_id, "applied": list(refreshed), "rejected": rejected, "message": message, **extra}
 
+    try:
+        refreshed = _refresh_support(store, config.dream_pattern_min_episodes, started)
+        revision = store.revision()
+    except Exception as exc:  # the refresh is one transaction: a failure leaves the store as it was
+        message = f"{type(exc).__name__}: {exc}"
+        _LOG.warning("relatedb dream pattern pass %s failed in the support refresh: %s", run_id, message)
+        try:
+            _dream._record_run(store, props_for("failed", failures=[message], extra={"error": message}))
+        except Exception:
+            _LOG.warning("relatedb dream pattern pass %s: could not record the failure", run_id, exc_info=True)
+        return result("failed", message)
     if refusal is not None:
         reason, message = refusal
         _dream._record_run(store, props_for("refused", failures=[message], extra={"error": message, "reason": reason}))

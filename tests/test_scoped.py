@@ -361,3 +361,117 @@ def test_concurrent_appends_from_threads_lose_nothing(tmp_path):
     [t.join() for t in threads]
     assert not errors
     assert sorted(scoped.user_md_entries(tmp_path)) == sorted(texts)
+
+
+def _capture_every_kind(p):
+    p.sync_turn("what is my editor?", "dunno")
+    p.flush_sync()
+    p.on_memory_write("add", "user", "editor is helix")
+    p.handle_tool_call("relatedb_remember", {"text": "editor is helix", "slot": "pref/editor"})
+    p.handle_tool_call("relatedb_correct", {"slot": "pref/editor", "text": "editor is vim"})
+    p.on_pre_compress([{"role": "user", "content": "compress me"}])
+    p.on_delegation("task", "result", child_session_id="child")
+
+
+def _episode_projects(p):
+    rows = p.store.run("MATCH (ep:Episode) RETURN ep.kind AS kind, ep.project AS project")
+    assert {r["kind"] for r in rows} == {"message", "memory_write", "tool_call", "pre_compress", "delegation"}
+    return [r["project"] for r in rows]
+
+
+def test_every_captured_episode_records_the_session_project(tmp_path):
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), project="project-a")
+    try:
+        _capture_every_kind(p)
+        assert set(_episode_projects(p)) == {"project-a"}
+    finally:
+        p.shutdown()
+
+
+def test_project_comes_from_env_and_never_from_agent_workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("RELATEDB_PROJECT", "from-env")
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), agent_workspace="/work/x")
+    try:
+        _capture_every_kind(p)
+        assert set(_episode_projects(p)) == {"from-env"}
+    finally:
+        p.shutdown()
+    monkeypatch.delenv("RELATEDB_PROJECT")
+    q = RelateDBMemoryProvider()
+    q.initialize("s", hermes_home=str(tmp_path / "other"), embedder=FakeEmbedder(dim=DIM), agent_workspace="/work/x")
+    try:
+        _capture_every_kind(q)
+        assert set(_episode_projects(q)) == {None}
+    finally:
+        q.shutdown()
+
+
+def test_unscoped_episode_has_no_project_property_and_legacy_episode_reads_none(tmp_path):
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM))
+    try:
+        p.store.record_episode(episode_id="ep-legacy", session="s", kind="message", at=T0, text="old")
+        p.store.record_episode(episode_id="ep-new", session="s", kind="message", at=T0, text="new", project="a")
+        keys = {r["k"] for r in p.store.run("MATCH (ep:Episode {id: 'ep-legacy'}) UNWIND keys(ep) AS k RETURN k")}
+        assert keys == {"id", "session", "kind", "at", "text"}
+        rows = {r["id"]: r["project"] for r in p.store.run("MATCH (ep:Episode) RETURN ep.id AS id, ep.project AS project")}
+        assert rows == {"ep-legacy": None, "ep-new": "a"}
+    finally:
+        p.shutdown()
+
+
+_OPEN_DB = "MATCH (f:Fact) WHERE f.slot = 'dream/a/db' AND f.closedAt IS NULL RETURN f.text AS t"
+_ALL_DB = "MATCH (f:Fact) WHERE f.slot = 'dream/a/db' RETURN count(f) AS c"
+
+
+def _held_back_first_read(provider, ctx):
+    _episode(provider, 1, at="2026-03-05T08:00:00Z")
+    ctx.llm.script({"observations": [
+        {"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"},
+        {"scope": "a", "kind": "decision", "topic": "db", "text": "Use MySQL"},
+        {"scope": "a", "kind": "decision", "topic": "cache", "text": "Use Redis"},
+    ]})
+    real = ctx.llm.complete_structured
+
+    def concurrent_write(**kwargs):
+        _decide(provider, "a", "cache", "Use Memcached", at="2026-03-04T08:00:00Z", fid="f-concurrent")
+        return real(**kwargs)
+
+    ctx.llm.complete_structured = concurrent_write
+    first = scoped.run_scoped_pass(ctx, provider)
+    ctx.llm.complete_structured = real
+    assert "stale_revision" in [r["reason"] for r in first["rejected"]]
+    assert provider.store.run(_OPEN_DB) == [{"t": "Use MySQL"}]
+    return first
+
+
+@pytest.mark.parametrize("order", [("Use PG", "Use MySQL"), ("Use MySQL", "Use PG")])
+def test_rereading_a_held_back_batch_that_grew_keeps_the_later_decision_open(provider, ctx, order):
+    _held_back_first_read(provider, ctx)
+    _episode(provider, 2, at="2026-03-06T08:00:00Z")
+    for _ in range(3):
+        ctx.llm.script({"observations": [
+            {"scope": "a", "kind": "decision", "topic": "db", "text": t} for t in order
+        ]})
+        scoped.run_scoped_pass(ctx, provider)
+        assert provider.store.run(_OPEN_DB) == [{"t": "Use MySQL"}]
+        assert provider.store.run(_ALL_DB) == [{"c": 2}]
+
+
+def test_rereading_a_grown_batch_after_a_rollback_leaves_the_rolled_back_fact_closed(provider, ctx):
+    from relatedb_memory import dream
+
+    first = _held_back_first_read(provider, ctx)
+    dream.rollback_run(provider.store, first["run_id"])
+    assert provider.store.run(_OPEN_DB) == []
+    _episode(provider, 2, at="2026-03-06T08:00:00Z")
+    for _ in range(2):
+        ctx.llm.script({"observations": [
+            {"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"},
+            {"scope": "a", "kind": "decision", "topic": "db", "text": "Use MySQL"},
+        ]})
+        scoped.run_scoped_pass(ctx, provider)
+        assert provider.store.run(_OPEN_DB) == []
+        assert provider.store.run(_ALL_DB) == [{"c": 2}]

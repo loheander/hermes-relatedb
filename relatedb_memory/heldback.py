@@ -89,6 +89,25 @@ def list_held_back(store: RelateStore) -> list[dict[str, Any]]:
     return [_public(r) for r in rows]
 
 
+def as_proposals(store: RelateStore) -> list[dict[str, Any]]:
+    """The review items shaped for ``dream_proposals()``, beside the ``USER.md`` proposals (ADR-0018).
+
+    ``text`` is a label that never repeats the decision, so nothing that reads ``text`` as ``USER.md``
+    content can pick a project decision up; the proposed text is in ``decision``.
+    """
+    out = []
+    for item in list_held_back(store):
+        where = item["scope"] or "no project named"
+        out.append({
+            "id": item["id"], "type": "decision", "target": None,
+            "text": f"Project decision held back ({item['cause']}): {where}",
+            "decision": item["text"], "status": item["status"], "reason": item["reason"],
+            "scope": item["scope"], "cause": item["cause"],
+            "source_episode": item["source_episode"], "source_project": item["source_project"],
+        })
+    return out
+
+
 def _read(conn: Any, held_id: str) -> dict[str, Any]:
     rows = _dream._rows(conn, "MATCH (h:HeldBack {id: $id}) " + _RETURN, id=held_id)
     if not rows:

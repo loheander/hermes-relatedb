@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-11
+
 ### Changed
 
 - README: a "Dream Mode (opt-in)" section after Usage with how to enable it, test it (`dream --status`, `dream --dry-run`, `RELATEDB_DREAM_DRY_RUN=1`, `hermes plugins idle-tasks`) and undo a run. The five hackathon-template sections are unchanged.

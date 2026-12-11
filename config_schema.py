@@ -169,6 +169,33 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             group="Dream Mode",
         ),
         ProviderField(
+            key="dream_patterns",
+            label="Pattern inference",
+            kind=KIND_BOOL,
+            default="false",
+            description=(
+                "Also look for tendencies that recur across several conversations and recall them as unconfirmed "
+                "inferences with their source count. Needs Dream Mode. Off by default; each run makes one more model call."
+            ),
+            group="Dream Mode",
+        ),
+        ProviderField(
+            key="dream_pattern_min_episodes",
+            label="Pattern minimum episodes",
+            kind=KIND_NUMBER,
+            default="3",
+            description="Fewest distinct original episodes that must support a pattern. Several observations from one episode, and summaries of the same episodes, count once.",
+            group="Dream Mode",
+        ),
+        ProviderField(
+            key="dream_pattern_share",
+            label="Pattern share of recall",
+            kind=KIND_NUMBER,
+            default="0.15",
+            description="Largest share of the facts per turn that inferred patterns may fill (0 to 1).",
+            group="Dream Mode",
+        ),
+        ProviderField(
             key="project",
             label="Project scope",
             kind=KIND_TEXT,

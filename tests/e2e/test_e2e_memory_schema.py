@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from relatedb_memory.embedder import FakeEmbedder
+from relatedb_memory.embedder import FakeEmbedder, format_vector
 from relatedb_memory.provider import RelateDBMemoryProvider
 from relatedb_memory.schema import FACT_ORIGINS
 from relatedb_memory.store import EPISODE_KINDS
@@ -93,6 +93,27 @@ def store_with_every_write_path(world):
         sources=["ep-1", "f1"], episodes=["ep-1"], recorded_at=T0,
         embedding=world.embedder.embed_one("Ada leads the team"),
     )
+    # a summary episode that points back to the episode it summarises (ADR-0014)
+    s.record_episode(
+        episode_id="ep-summary", session="s1", kind="message", at=T0, text="Summary of ep-1", summarises=["ep-1"]
+    )
+    # an inferred pattern (ADR-0014): a Fact of kind pattern, derived from an observation and its episode
+    s.submit(
+        s.pattern_write_op(
+            pattern_id="p1", text="Tends to want the lead named first", slot="pattern/lead", support=1,
+            observations=["o1"], episodes=["ep-1"], recorded_at=T0,
+            vec=format_vector(world.embedder.embed_one("Tends to want the lead named first"), expected_dim=EMBEDDING_DIM),
+        )
+    )
+    # a pattern retired by an explicit statement keeps its links and records the statement
+    s.submit(
+        s.pattern_write_op(
+            pattern_id="p2", text="Tends to want the office named first", slot="pattern/office", support=1,
+            observations=["o1"], episodes=["ep-1"], recorded_at=T0,
+            vec=format_vector(world.embedder.embed_one("Tends to want the office named first"), expected_dim=EMBEDDING_DIM),
+        )
+    )
+    s.submit(s.pattern_close_op(pattern_id="p2", closed_at="2026-03-02T00:00:00Z", retired_by="f1"))
     # an explicit correction (origin correction), a Dream-derived fact (runId) and a possible conflict
     json.loads(world.provider.handle_tool_call("relatedb_correct", {"slot": "team/pet", "text": "a dog"}))
     write_fact(world, "f6", "team/editor", T0, text="the editor is vim")

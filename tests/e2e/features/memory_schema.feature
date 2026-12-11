@@ -20,6 +20,14 @@ Feature: Memory graph schema contract
     Observation (also a Fact) {kind, speaker, support}
                                             a typed fact derived by Dream Mode
                                             from episodes (ADR-0011)
+    Pattern (a Fact with kind "pattern") {kind, support, retiredBy}
+                                            an inferred, unconfirmed tendency in the
+                                            slot pattern/<topic> or
+                                            pattern/<scope>/<topic>; support is the
+                                            number of distinct original source
+                                            episodes; retiredBy is the id of the
+                                            explicit statement that retired it
+                                            (ADR-0014)
     Store    {id, revision}                 one node holding the store revision, a
                                             counter that only grows; it is bumped by
                                             each write that adds or closes a fact
@@ -41,6 +49,13 @@ Feature: Memory graph schema contract
     (:Observation)-[:DERIVED_FROM]->(:Episode | :Fact)
                                             the evidence an observation came from;
                                             at least one link (ADR-0011)
+    (:Fact {kind: "pattern"})-[:DERIVED_FROM]->(:Observation | :Episode)
+                                            the observations a pattern rests on and
+                                            the original episodes behind them
+                                            (ADR-0014)
+    (:Episode)-[:SUMMARISES]->(:Episode)    the episodes a summary episode stands
+                                            for; support resolves through it to the
+                                            original episodes (ADR-0014)
 
   Fact.origin says how the fact was captured: turn, pre_compress, memory_write,
   remember, correction (an explicit user correction) or dream (derived by Dream
@@ -63,13 +78,13 @@ Feature: Memory graph schema contract
     Then the node labels are exactly "Entity, Episode, Fact, Observation, Store"
     And the "Entity" nodes have exactly the properties "key"
     And the "Episode" nodes have exactly the properties "at, id, kind, session, text"
-    And the "Fact" nodes have exactly the properties "closedAt, embedding, id, kind, origin, recordedAt, revision, runId, slot, speaker, support, text, validFrom, validTo"
+    And the "Fact" nodes have exactly the properties "closedAt, embedding, id, kind, origin, recordedAt, retiredBy, revision, runId, slot, speaker, support, text, validFrom, validTo"
     And the "Observation" nodes have exactly the properties "embedding, id, kind, origin, recordedAt, revision, speaker, support, text, validFrom"
     And the "Store" nodes have exactly the properties "id, revision"
 
   Scenario: The graph has exactly the documented relationship types and directions
     Given a store written through every write path
-    Then the relationships are exactly "ABOUT:Fact>Entity, CONFLICTS_WITH:Fact>Fact, DERIVED_FROM:Fact+Observation>Episode, DERIVED_FROM:Fact+Observation>Fact, DUPLICATE_OF:Fact>Fact, FROM:Fact>Episode, FROM:Fact+Observation>Episode, MENTIONS:Episode>Entity, SUPERSEDES:Fact>Fact"
+    Then the relationships are exactly "ABOUT:Fact>Entity, CONFLICTS_WITH:Fact>Fact, DERIVED_FROM:Fact+Observation>Episode, DERIVED_FROM:Fact+Observation>Fact, DERIVED_FROM:Fact>Episode, DERIVED_FROM:Fact>Fact+Observation, DUPLICATE_OF:Fact>Fact, FROM:Fact>Episode, FROM:Fact+Observation>Episode, MENTIONS:Episode>Entity, SUMMARISES:Episode>Episode, SUPERSEDES:Fact>Fact"
     And the "DUPLICATE_OF" relationships have exactly the properties "detectedAt, score"
     And the "CONFLICTS_WITH" relationships have exactly the properties "detectedAt"
     And the "SUPERSEDES" relationships have no properties

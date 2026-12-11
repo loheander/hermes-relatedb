@@ -1,8 +1,8 @@
 """Acceptance scenarios for pattern inference (#60, part of #33).
 
 The scenarios live in ``features/dream_pattern_inference.feature``; this module
-binds each step to the public seams only. It pins the contract proposed in
-ADR-0014 (Proposed); wording changes in the feature file are the review surface::
+binds each step to the public seams only. It pins the contract of
+ADR-0014 (Accepted); wording changes in the feature file are the review surface::
 
     dream.register(ctx, provider)              # also registers "relatedb-dream-patterns" when patterns are on
     ctx.fire_idle_task("relatedb-dream-patterns")
@@ -12,8 +12,8 @@ ADR-0014 (Proposed); wording changes in the feature file are the review surface:
     provider.system_prompt_block() -> str
     provider.handle_tool_call("relatedb_cypher" | "relatedb_as_of" | "relatedb_remember", ...)
 
-Typed observations (ADR-0011, in review) are modelled as facts in the slot
-``observation/<id>`` whose episode is the episode they cite. The model is
+Typed observations (ADR-0011) are ``:Fact:Observation`` nodes with ``kind``, ``speaker`` and ``support`` and no
+slot, written through ``store.record_observation``; each cites the episode it came from. The model is
 scripted through the fake Hermes context (``fake_ctx``); a pattern pass
 returns ``{"patterns": [{"topic", "text", "evidence": [observation ids]}],
 "retire": [{"pattern": id, "statement": fact id}]}``. Support is counted by
@@ -44,6 +44,9 @@ INSTRUCTION_WORDS = re.compile(r"\b(always|never|must|should|ensure|remember to|
 
 @pytest.fixture
 def world(tmp_path, fake_ctx, monkeypatch):
+    # Dream Mode is opt-in and refuses an unchosen model slot (ADR-0009, ADR-0010), so the world chooses a slot,
+    # as the other Dream scenarios do.
+    fake_ctx.host_config["auxiliary"]["relatedb_consolidation"] = {"provider": "dream-cloud", "model": "dream-small"}
     state = SimpleNamespace(
         home=tmp_path, ctx=fake_ctx, embedder=FakeEmbedder(dim=EMBEDDING_DIM), monkeypatch=monkeypatch,
         provider=None, observations=[], episodes=set(), min_support=3, pattern_text=None, line="",
@@ -87,8 +90,8 @@ def _day(n):
     return f"2026-03-{int(n):02d}T10:00:00Z"
 
 
-def _observe(world, text, episode, slot=None, scope=None):
-    """Record one observation fact that cites ``episode``; returns its id."""
+def _observe(world, text, episode):
+    """Record one typed observation (``:Fact:Observation``, no slot) that cites ``episode``; returns its id."""
     provider = _provider(world)
     index = len(world.observations) + 1
     if episode not in world.episodes:
@@ -97,15 +100,13 @@ def _observe(world, text, episode, slot=None, scope=None):
             episode_id=episode, session=f"s-{episode}", kind="message", at=_day(len(world.episodes)),
             text="session transcript", mentions=[],
         )
-    fact_id = f"obs-{index}"
-    slot = slot or (f"observation/{scope}/{fact_id}" if scope else f"observation/{fact_id}")
-    provider.store.record_fact(
-        fact_id=fact_id, text=text, slot=slot, valid_from=_day(len(world.episodes)),
-        recorded_at=_day(len(world.episodes)), episode_id=episode, about=[], embedding=world.embedder.embed_one(text),
-        origin="turn",
+    observation_id = f"obs-{index}"
+    provider.store.record_observation(
+        observation_id=observation_id, text=text, kind="statement", speaker="user", sources=[episode],
+        episodes=[episode], recorded_at=_day(len(world.episodes)), embedding=world.embedder.embed_one(text),
     )
-    world.observations.append(SimpleNamespace(id=fact_id, text=text, episode=episode, slot=slot))
-    return fact_id
+    world.observations.append(SimpleNamespace(id=observation_id, text=text, episode=episode))
+    return observation_id
 
 
 def _infer(world, text, evidence_ids, scope=None):
@@ -136,7 +137,7 @@ def _user_md(world):
 
 def _supported_pattern(world, text, episodes, scope=None):
     for i in range(1, episodes + 1):
-        _observe(world, f"Observation {i}: asks for the migration plan first", f"ep-{i}", scope=scope)
+        _observe(world, f"Observation {i}: asks for the migration plan first", f"ep-{i}")
     _infer(world, text, [o.id for o in world.observations], scope=scope)
 
 
@@ -206,13 +207,10 @@ def given_summary(world, text, episode):
 def given_summary_episode(world, summary, first, second):
     provider = _provider(world)
     provider.store.record_episode(
-        episode_id=summary, session=f"s-{summary}", kind="message", at=_day(9), text="summary of earlier sessions", mentions=[]
+        episode_id=summary, session=f"s-{summary}", kind="message", at=_day(9), text="summary of earlier sessions",
+        mentions=[], summarises=[first, second],
     )
     world.episodes.add(summary)
-    for original in (first, second):
-        provider.store.run(
-            "MATCH (s:Episode {id: $s}), (o:Episode {id: $o}) CREATE (s)-[:SUMMARISES]->(o)", s=summary, o=original
-        )
 
 
 @given(parsers.parse('a summary observation "{text}" stored in episode "{episode}" is cited as evidence'))
@@ -300,11 +298,8 @@ def when_observation_given_as_statement(world):
 def when_superseded(world, count):
     provider = _provider(world)
     for obs in world.observations[:count]:
-        provider.store.record_fact(
-            fact_id=f"{obs.id}-v2", text=f"Corrected: {obs.text}", slot=obs.slot, valid_from=_day(20),
-            recorded_at=_day(20), episode_id=obs.episode, about=[], embedding=world.embedder.embed_one(obs.text),
-            origin="turn",
-        )
+        # An observation has no slot, so it is superseded by closing it (a fact is never deleted).
+        assert provider.store.close_fact(fact_id=obs.id, valid_to=_day(20), closed_at=_day(20)) == 1
 
 
 @when("Dream Mode runs again")
@@ -325,7 +320,7 @@ def when_attempted(world):
         episode_id="ep-1", session="s-ep-1", kind="message", at=_day(1), text="session transcript", mentions=[]
     )
     world.ctx.llm.script({"observations": [
-        {"scope": None, "kind": "observation", "topic": "answer-order", "text": OBSERVED_TEXT}
+        {"scope": "project-a", "kind": "decision", "topic": "answer-order", "text": OBSERVED_TEXT}
     ]})
     dream.register(world.ctx, _provider(world))
     if OBS_TASK in world.ctx.idle_tasks:
@@ -439,7 +434,7 @@ def no_promotion(world, text):
     rows = _cypher(
         world,
         "MATCH (f:Fact) WHERE f.closedAt IS NULL AND (f.kind IS NULL OR f.kind <> 'pattern') "
-        "AND NOT f.slot STARTS WITH 'observation/' AND f.text CONTAINS $text RETURN f.id AS id",
+        "AND NOT f:Observation AND f.text CONTAINS $text RETURN f.id AS id",
         text=text,
     )
     assert rows == []

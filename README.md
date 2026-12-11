@@ -231,6 +231,44 @@ Every command prints JSON and accepts `--path` to target a store other than the 
 
 ---
 
+## Dream Mode (opt-in)
+
+Dream Mode periodically reads the episodes the plugin has captured and proposes consolidated facts: typed observations, scoped project decisions, corrections and `USER.md` profile entries. Every proposal is checked against a closed schema, a correction is applied only if the store has not changed since the run read it, and each run is recorded as a `(:DreamRun)` node that `dream --rollback` can revert. It is off by default. With it off, nothing registers and no model is called. It runs on Hermes v1.0.0 (2026.9.24); the design is in ADR-0009 to ADR-0019 and every setting is in [CONFIGURATION.md](CONFIGURATION.md#dream-mode).
+
+**Enable it.** Dream Mode never uses your chat model by default. It needs its own auxiliary slot, and refuses to run, with no model call, while the slot is unset:
+
+```yaml
+# ~/.hermes/config.yaml
+memory:
+  relatedb-memory:
+    dream: true
+
+auxiliary:
+  relatedb_consolidation:
+    provider: openrouter                 # any Hermes provider, local or cloud
+    model: some/model
+    base_url: https://openrouter.ai/api/v1
+    key_env: OPENROUTER_API_KEY          # `custom` and `openrouter` need a URL and a key
+```
+
+Then restart the gateway (`hermes gateway restart`). The scoped task `relatedb-dream` and the maintenance task `relatedb-dream-maintenance` run once a day while Hermes is idle. Pattern inference (`dream_patterns`) is a separate opt-in that costs extra model calls.
+
+**Test it, cheapest and safest first:**
+
+```sh
+hermes relatedb-memory dream --status     # model route, last run, pending episodes; reads only, no model call
+hermes relatedb-memory dream --dry-run    # one model call (it can cost money); records a DreamRun, applies nothing
+hermes plugins idle-tasks relatedb-memory # the two idle tasks: last run, status, next due
+```
+
+To rehearse the scheduled tasks without touching your memory, set `RELATEDB_DREAM_DRY_RUN=1` in the environment of the Hermes process. They then call the model and record a dry-run `DreamRun`, but write no fact, observation, proposal or checkpoint. To rehearse on a copy of the store, point `RELATEDB_DB_PATH` at the copy. Copy it with the same `relate-db` version that Hermes runs: relate-db 1.6 upgrades a store in place, and older versions cannot read it afterwards.
+
+**Check and undo a run.** `hermes relatedb-memory dream --status` shows the latest run and the model that answered. `hermes relatedb-memory dream --rollback <run-id>` closes the facts that run derived and keeps the history. Held-back decisions (strict provenance) and `USER.md` proposals are listed by `provider.dream_proposals()`; nothing reaches `USER.md` until you approve it.
+
+**Cost and routing.** On a timeout, rate limit or server error Hermes may fall back to its `fallback_chain` or to the chat model, and the run report names the model that answered. To make a run fail instead, set `dream_fallback: refuse` (ADR-0016). See [CONFIGURATION.md](CONFIGURATION.md#dream_fallback).
+
+---
+
 ## Configuration
 
 The defaults suit most people. Every setting is documented in [CONFIGURATION.md](CONFIGURATION.md). To change them, run `hermes memory setup relatedb-memory` or edit `memory.relatedb-memory` in `<hermes_home>/config.yaml`:

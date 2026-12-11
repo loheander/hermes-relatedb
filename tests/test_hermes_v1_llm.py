@@ -183,7 +183,7 @@ def _snapshot(provider):
         "processed": run(
             "MATCH (r:DreamRun)-[:PROCESSED]->(ep:Episode) WHERE r.mode <> 'maintenance' RETURN ep.id AS id"
         ),
-        "checkpoints": run("MATCH (r:DreamRun) WHERE r.checkpoint IS NOT NULL RETURN r.id AS id"),
+        "checkpoints": run("MATCH (r:DreamRun) WHERE r.checkpointAfter IS NOT NULL RETURN r.id AS id"),
     }
 
 
@@ -278,3 +278,12 @@ def test_cli_dream_fails_with_guidance_when_no_context_can_be_built(provider, mo
     monkeypatch.setattr(cli, "_hermes_context", lambda: None)
     assert cli.main(["dream", "--dry-run"], provider=provider) == 1
     assert "RELATEDB_DREAM_DRY_RUN" in capsys.readouterr().err
+
+
+def test_dry_run_scoped_pass_writes_no_profile_proposal(provider, ctx):
+    _episode(provider, "ep-1", "Keep answers short")
+    ctx.script({"observations": [{"scope": None, "kind": "preference", "topic": "style", "text": "Prefers concise answers"}]})
+    out = scoped.run_scoped_pass(ctx, provider, dry_run=True)
+    assert out["outcome"] == "completed", out
+    assert [a["result"] for a in out["applied"]] == ["would_create"]
+    assert _snapshot(provider)["proposals"] == []

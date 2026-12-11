@@ -367,8 +367,13 @@ class RelateStore:
         text: str,
         mentions: Sequence[str] = (),
         summarises: Sequence[str] = (),
+        project: str | None = None,
     ) -> None:
         """Idempotently upsert an ``:Episode`` and its ``:MENTIONS`` entity links.
+
+        ``project`` is the session's configured project scope (ADR-0013). It is stored as
+        ``Episode.project`` only when given; an unscoped session, and every episode captured
+        before the property existed, has none.
 
         ``summarises`` names the existing episodes this one summarises; each becomes a
         ``(:Episode)-[:SUMMARISES]->(:Episode)`` link (ADR-0014).
@@ -383,13 +388,15 @@ class RelateStore:
         def _op(conn: Any) -> None:
             conn.execute(
                 "MERGE (ep:Episode {id: $episode_id}) "
-                "ON CREATE SET ep.session = $session, ep.kind = $kind, ep.at = $at, ep.text = $text",
+                "ON CREATE SET ep.session = $session, ep.kind = $kind, ep.at = $at, ep.text = $text"
+                + (", ep.project = $project" if project is not None else ""),
                 {
                     "episode_id": episode_id,
                     "session": session,
                     "kind": kind,
                     "at": at,
                     "text": text,
+                    **({"project": project} if project is not None else {}),
                 },
             )
             for key in mention_keys:

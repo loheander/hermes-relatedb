@@ -77,6 +77,8 @@ def open_schema_store(world):
 def store_with_every_write_path(world):
     s = world.store
     s.record_episode(episode_id="ep-1", session="s1", kind="message", at=T0, text="Ada leads", mentions=["ada"])
+    # an episode of a project-scoped session (ADR-0013); an unscoped one has no project property
+    s.record_episode(episode_id="ep-scoped", session="s1", kind="message", at=T0, text="Scoped", project="project-a")
     write_fact(world, "f1", "team/lead", T0)
     # correction: closes f1, adds f2, links SUPERSEDES
     write_fact(world, "f2", "team/lead", "2026-03-20T09:00:00Z", valid_from="2026-03-10T00:00:00Z")

@@ -17,6 +17,9 @@ RANGE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX fact_slot IF NOT EXISTS FOR (f:Fact) ON (f.slot)",
 )
 
+#: The store revision counter lives on one ``(:Store {id})`` node (ADR-0012).
+STORE_NODE_ID = "store"
+
 VECTOR_INDEX_TEMPLATE = (
     "CREATE VECTOR INDEX fact_embedding IF NOT EXISTS "
     "FOR (f:Fact) ON (f.embedding) WITH [f.closedAt] "
@@ -26,7 +29,8 @@ VECTOR_INDEX_TEMPLATE = (
 
 #: Fact origin values (ADR-0007). Deliberate facts are always eligible in recall;
 #: captured facts are capped at a share of ``k``.
-DELIBERATE_ORIGINS: frozenset[str] = frozenset({"memory_write", "remember"})
+#: ``correction`` is a deliberate, explicit user correction (ADR-0012); it outranks every other origin.
+DELIBERATE_ORIGINS: frozenset[str] = frozenset({"memory_write", "remember", "correction"})
 CAPTURED_ORIGINS: frozenset[str] = frozenset({"turn", "pre_compress"})
 #: Observations derived by Dream Mode are neither deliberate nor captured (ADR-0011).
 OBSERVATION_ORIGINS: frozenset[str] = frozenset({"dream"})

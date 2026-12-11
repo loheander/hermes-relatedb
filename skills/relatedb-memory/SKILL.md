@@ -8,6 +8,7 @@ description: Bi-temporal RelateDB memory graph for Hermes Agent (remember, recal
 Use the `relatedb_*` tools to store and audit durable knowledge without overwriting history:
 
 - **`relatedb_remember(text, slot, about?, valid_from?)`**: Store or update a fact in a named `slot` (e.g. `project/owner`, `prefs/editor`). Supersedes any open fact in that slot non-destructively.
+- **`relatedb_correct(slot, text)`**: Use only when the user says a stored fact is wrong or has changed. The corrected text replaces the open fact of the slot at once, the old version stays as closed history, and nothing Dream Mode infers can overwrite it. For an ordinary update, use `relatedb_remember`.
 - **`relatedb_recall(query, k?)`**: Semantic vector search over open facts (`closedAt IS NULL`), returning `about` entities, `learnedFrom` episode provenance, and `replaced` prior facts.
 - **`relatedb_forget(slot? | fact_id?)`**: Close an active fact without deleting history.
 - **`relatedb_as_of(slot, on)`**: Audit `trueOn` (world validity) vs `believedOn` (agent belief at `on`).

@@ -2,7 +2,7 @@
 
 The schema is stated in ``features/memory_schema.feature``; this module binds
 its steps to the real write paths (``record_episode``, ``record_fact``,
-``retract_slot``, ``dedupe_facts`` and ``relatedb_remember``) and checks the
+``retract_slot``, ``dedupe_facts``, ``relatedb_remember`` and ``relatedb_correct``) and checks the
 result with Cypher introspection. Every check is exhaustive: an unlisted label,
 property or relationship type fails the suite.
 """
@@ -93,6 +93,14 @@ def store_with_every_write_path(world):
         sources=["ep-1", "f1"], episodes=["ep-1"], recorded_at=T0,
         embedding=world.embedder.embed_one("Ada leads the team"),
     )
+    # an explicit correction (origin correction), a Dream-derived fact (runId) and a possible conflict
+    json.loads(world.provider.handle_tool_call("relatedb_correct", {"slot": "team/pet", "text": "a dog"}))
+    write_fact(world, "f6", "team/editor", T0, text="the editor is vim")
+    s.record_fact(
+        fact_id="f7", text="the editor is VS Code", slot="team/editor-notes", valid_from=T0, recorded_at=T0,
+        episode_id="ep-1", embedding=world.embedder.embed_one("the editor is VS Code"), origin="dream", run_id="dr-1",
+    )
+    s.record_conflict(fact_id="f7", other_id="f6", detected_at=T0)
     # relatedb_remember
     json.loads(
         world.provider.handle_tool_call("relatedb_remember", {"slot": "team/pet", "text": "a cat", "about": ["cat"]})

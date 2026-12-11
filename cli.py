@@ -250,20 +250,71 @@ def _cmd_dream(args: argparse.Namespace) -> int:
     if not resolve_config(dream.hermes_home()).dream:
         print("Dream Mode is off. Set memory.relatedb-memory.dream: true (or RELATEDB_DREAM=true) to enable it.", file=sys.stderr)
         return 1
+    if args.rollback:
+        return _rollback_dream(args)
     if ctx is None or not hasattr(ctx, "llm"):
         print("The dream command needs the Hermes plugin context, which this invocation does not have.", file=sys.stderr)
         return 1
+    provider = getattr(args, "_provider", None)
+    embedder = getattr(args, "_embedder", None)
+    if provider is not None and embedder is None:
+        embedder = getattr(provider, "_embedder", None)
     if args.dry_run:
         print("Dry run: this calls the model once and can incur charges; nothing is applied and the checkpoint does not move.")
     result = dream.run_dream(
-        ctx, mode="manual", dry_run=args.dry_run, embedder=getattr(args, "_embedder", None), db_path=args.path,
+        ctx, mode="manual", dry_run=args.dry_run, embedder=embedder, db_path=args.path,
         limit=args.limit, timeout=args.timeout, retries=args.retries,
+        store=provider.store if provider is not None else None,
     )
     out = sys.stdout if result.exit_code == 0 else sys.stderr
     for line in result.report:
         print(line, file=out)
     print(json.dumps(result.summary()), file=out)
     return result.exit_code
+
+
+def _rollback_dream(args: argparse.Namespace) -> int:
+    """``dream --rollback <run id>``: close the facts a run derived; calls no model (ADR-0012)."""
+    from relatedb_memory import dream
+    from relatedb_memory.config import resolve_config
+    from relatedb_memory.embedder import get_embedder
+
+    provider = getattr(args, "_provider", None)
+    if provider is not None:
+        store, owned = provider.store, False
+    else:
+        import dataclasses
+
+        from relatedb_memory.schema import get_vector_index_dim
+        from relatedb_memory.storage import connect_read_only
+
+        config = resolve_config(dream.hermes_home())
+        if args.path:
+            config = dataclasses.replace(config, db_path=Path(args.path).expanduser().resolve())
+        dim = None
+        if config.db_path.exists():
+            conn = connect_read_only(config.db_path)
+            try:
+                dim = get_vector_index_dim(conn)
+            finally:
+                conn.close()
+        embedder = getattr(args, "_embedder", None)
+        try:
+            store = dream.open_store(config, dim or (embedder or get_embedder(config.embedding_model)).dim)
+        except dream.StoreBusyError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        owned = True
+    try:
+        outcome = dream.rollback_run(store, args.rollback)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    finally:
+        if owned:
+            store.close()
+    print(json.dumps(outcome))
+    return 0
 
 
 def _positive_int(raw: str) -> int:
@@ -333,6 +384,10 @@ def _register_dream(subparser: Any) -> None:
         "--status", action="store_true",
         help="Print the model route, the last run, pending episodes and checkpoint; reads only, calls no model",
     )
+    p_dream.add_argument(
+        "--rollback", metavar="RUN_ID", default=None,
+        help="Close the facts the given run derived; history is kept and nothing it superseded is reopened",
+    )
     p_dream.add_argument("--path", default=None, help="Store path override")
     p_dream.add_argument("--limit", type=_positive_int, default=None, help="Episodes per batch (default: dream_batch_size)")
     p_dream.add_argument("--timeout", type=_positive_seconds, default=None, help="Seconds per model attempt (default: the slot timeout)")
@@ -356,12 +411,17 @@ def relatedb_command(args: argparse.Namespace) -> int:
     return int(handler(args))
 
 
-def main(argv: Sequence[str] | None = None, *, ctx: Any = None, embedder: Any = None) -> int:
-    """Run the CLI. ``ctx`` is the plugin context the host captured; ``embedder`` mirrors the provider's."""
+def main(argv: Sequence[str] | None = None, *, ctx: Any = None, embedder: Any = None, provider: Any = None) -> int:
+    """Run the CLI. ``ctx`` is the plugin context the host captured; ``embedder`` mirrors the provider's.
+
+    ``provider`` is the memory provider that already holds the store: ``dream`` then writes through
+    its store, the single writer, instead of opening a second handle (ADR-0012).
+    """
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     args._ctx = ctx
     args._embedder = embedder
+    args._provider = provider
     return relatedb_command(args)
 
 

@@ -61,6 +61,9 @@ def world(tmp_path, monkeypatch, fake_ctx):
     (home / relatedb_config.CONFIG_FILENAME).write_text(
         yaml.safe_dump({"memory": {relatedb_config.PROVIDER_NAME: {"dream": True}}}), encoding="utf-8"
     )
+    # ADR-0010: Dream Mode refuses an unchosen model slot (merged after these scenarios were written),
+    # so the world chooses one, as the lifecycle scenarios do.
+    fake_ctx.host_config["auxiliary"]["relatedb_consolidation"] = {"provider": "dream-cloud", "model": "dream-small"}
     return SimpleNamespace(
         home=home, ctx=fake_ctx, embedder=FakeEmbedder(dim=DIM), provider=None, episodes=[],
         correction_id=None, recalled={}, opens=0, run_id=None, derived_slot=None, llm_calls_before=0,

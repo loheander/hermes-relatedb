@@ -95,7 +95,7 @@ Extract facts from conversation turns in the background. Set to `false` to recor
 
 The largest share of the recalled facts that *captured* facts may fill. A number from 0 to 1.
 
-Each fact has an `origin`. Captured facts come from `turn` and `pre_compress`; deliberate facts come from `remember` and `memory_write`. Deliberate facts are always eligible; captured facts fill at most `captured_share` of `prefetch_top_k`. `0` excludes captured facts from recall, `1` removes the cap.
+Each fact has an `origin`. Captured facts come from `turn` and `pre_compress`; deliberate facts come from `remember`, `memory_write` and `correction` (an explicit user correction, ADR-0012). Deliberate facts are always eligible; captured facts fill at most `captured_share` of `prefetch_top_k`. `0` excludes captured facts from recall, `1` removes the cap.
 
 ### `observation_share`
 
@@ -156,6 +156,8 @@ The Hermes dashboard shows the same settings, defined in `config_schema.py`. A t
 ## Dream Mode
 
 Dream Mode consolidates captured episodes into reviewed facts and profile proposals with the Hermes plugin LLM (auxiliary task `relatedb_consolidation`). It is off by default; with `dream` false, capture and recall behave exactly as without it and nothing registers or calls a model. Each run is recorded as a `(:DreamRun)` node. `hermes relatedb-memory dream` runs it once, `--dry-run` calls the model and applies nothing (the call can incur charges), `--status` reads only. A run against a store that another run holds is refused with "store is busy". See ADR-0009.
+
+Corrections and safe apply (ADR-0012). The agent records an explicit correction with `relatedb_correct(slot, text)`; it takes effect at once and the old version is kept, closed. Dream proposals may be `fact`, `correction` (`corrects`: fact ids, `certainty`: `clear` or `ambiguous`) or `profile`. The store keeps a revision counter, and a run records the revision it read. A proposal whose slot or facts changed during the run is rejected as `stale_revision`, the checkpoint stays before the episodes it cites, and the next run re-evaluates it; a proposal for a slot whose open fact is an explicit correction is rejected as `contradicts_explicit_correction`. Other rejection reasons are `source_missing`, `source_closed` and `already_covered`. An ambiguous correction writes its statement in its own slot and links the two facts with a `CONFLICTS_WITH` edge; both stay open and recall marks both `conflict`. A run given a memory provider writes through that provider's store and opens no other handle. `dream --rollback <run id>` closes every open fact that run derived and removes the conflict edges it made; it reopens nothing, deletes nothing and keeps a newer explicit correction. A slot left without an open fact reads `No confirmed decision` in recall, and `relatedb_as_of` still shows the older text. The run record gets `rolledBackAt`.
 
 Dream Mode never uses the chat model by default. Choose its model in the Hermes `config.yaml`, under the auxiliary slot it registers:
 

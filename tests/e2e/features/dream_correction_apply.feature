@@ -1,4 +1,3 @@
-@pending_58
 Feature: Corrections win, conflicts stay visible, and Dream Mode applies changes safely
   A later correction replaces the statement it corrects and the old version is
   kept. Whether a statement corrects an earlier one or merely describes another

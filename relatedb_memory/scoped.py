@@ -365,8 +365,13 @@ def _assess_decision(conn: Any, slot: str, text: str, at: str, revision: int) ->
     return None, equal
 
 
-def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -> dict[str, Any]:
+def run_scoped_pass(
+    ctx: Any, provider: Any, *, timeout: float | None = None, dry_run: bool = False
+) -> dict[str, Any]:
     """One scoped Dream Mode pass through ``provider``'s store; never raises for an expected failure.
+
+    With ``dry_run`` the model is called and one ``(:DreamRun)`` with ``dryRun`` true is recorded, but no
+    fact, profile proposal or held-back item is written and no episode is marked processed (#122).
 
     Returns ``{"outcome", "run_id", "applied", "rejected", "message"}`` with outcome ``completed``,
     ``skipped``, ``failed`` or ``refused``.
@@ -392,7 +397,7 @@ def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) ->
 
     def props_for(outcome: str, **kwargs: Any) -> dict[str, Any]:
         return _dream._run_props(
-            run_id=run_id, started=started, mode=SCOPED_RUN_MODE, dry_run=False, outcome=outcome, before=None,
+            run_id=run_id, started=started, mode=SCOPED_RUN_MODE, dry_run=dry_run, outcome=outcome, before=None,
             after=None, episodes=batch_ids, proposals=kwargs.pop("proposals", every),
             applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", rejected),
             failures=kwargs.pop("failures", []), extra={**intended, "revision": revision, **kwargs.pop("extra", {})},
@@ -442,7 +447,7 @@ def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) ->
         applied, rejected, held_back, held = _publish(
             store, provider, props_for=props_for, batch=batch, revision=revision,
             decisions=decisions, preferences=preferences, rejected=rejected, answered=answered, every=every,
-            embedder=embedder,
+            embedder=embedder, dry_run=dry_run,
         )
     except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
         message = f"{type(exc).__name__}: {exc}"
@@ -455,14 +460,14 @@ def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) ->
         except Exception:
             _LOG.warning("relatedb dream scoped pass %s: could not record the failure", run_id, exc_info=True)
         return result("failed", message, **({"reason": reason} if reason else {}))
-    done = f"Processed {len(batch_ids)} episodes."
+    done = f"Dry run: read {len(batch_ids)} episodes, wrote nothing." if dry_run else f"Processed {len(batch_ids)} episodes."
     if held_back:
         done += " Decisions made stale by a change during the pass leave the batch pending; the next pass re-evaluates them."
     if held:
         done += f" Held back {len(held)} decision(s) for review: their project is not verified."
     return {
         "outcome": "completed", "run_id": run_id, "applied": applied, "rejected": rejected, "held_back": held,
-        "message": done,
+        "message": done, "dry_run": dry_run,
     }
 
 
@@ -479,8 +484,12 @@ def _publish(
     answered: Mapping[str, Any],
     every: Sequence[Any],
     embedder: Embedder,
+    dry_run: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, list[dict[str, Any]]]:
     """Write decisions, proposals and the ``DreamRun`` in one transaction.
+
+    With ``dry_run`` only the ``DreamRun`` is written; ``applied`` and ``held_back`` report what would be
+    written, with ``result`` ``would_create``, and no episode is marked processed.
 
     With ``dream_strict_provenance`` on, a decision whose named project differs from the project of the
     episodes read is not written: it becomes a ``(:HeldBack)`` item and is listed in the run's ``heldBack``.
@@ -525,7 +534,7 @@ def _publish(
         applied.clear()
         final_rejected[:] = rejected
         held_back.clear()
-        held_items[:] = _hold_back(conn, to_hold, batch, run_id=props["id"], source=newest)
+        held_items[:] = _hold_back(conn, to_hold, batch, run_id=props["id"], source=newest, dry_run=dry_run)
         plans: list[tuple[dict[str, Any], str | None]] = []
         for d in prepared:
             reason, equal = _assess_decision(conn, d["slot"], d["text"], at, revision)
@@ -569,14 +578,15 @@ def _publish(
             if equal is not None or key in written:
                 applied.append({**public, "fact_id": equal or d["id"], "result": "unchanged"})
                 continue
-            store.fact_write_op(
-                fact_id=d["id"], text=d["text"], slot=d["slot"], valid_from=at, recorded_at=at,
-                episode_id=newest["id"], about_keys=(), vec=d["vec"], supersedes_slot=None, origin="dream",
-                run_id=props["id"],
-            )(conn)
-            created.append(d["id"])
+            if not dry_run:
+                store.fact_write_op(
+                    fact_id=d["id"], text=d["text"], slot=d["slot"], valid_from=at, recorded_at=at,
+                    episode_id=newest["id"], about_keys=(), vec=d["vec"], supersedes_slot=None, origin="dream",
+                    run_id=props["id"],
+                )(conn)
+                created.append(d["id"])
             written.add(key)
-            applied.append({**public, "fact_id": d["id"], "result": "created"})
+            applied.append({**public, "fact_id": d["id"], "result": "would_create" if dry_run else "created"})
         proposal_ids: list[str] = []
         for pref in preferences:
             norm = normalise_text(pref["text"])
@@ -585,6 +595,10 @@ def _publish(
                 applied.append({**public, "result": "unchanged"})
                 continue
             proposal_id = _stable_id("up-", norm)
+            if dry_run:
+                known_proposals.add(norm)
+                applied.append({**public, "proposal_id": proposal_id, "result": "would_create"})
+                continue
             conn.execute(
                 "MERGE (p:ProfileProposal {id: $id}) "
                 "ON CREATE SET p.text = $text, p.status = 'pending', p.target = $target, "
@@ -598,7 +612,7 @@ def _publish(
             known_proposals.add(norm)
             proposal_ids.append(proposal_id)
             applied.append({**public, "proposal_id": proposal_id, "result": "created"})
-        processed = [] if held_back else [row["id"] for row in batch]
+        processed = [] if held_back or dry_run else [row["id"] for row in batch]
         props["applied"] = json.dumps(applied)
         props["rejected"] = json.dumps(final_rejected)
         if strict_provenance:
@@ -623,7 +637,7 @@ def _publish(
 
 def _hold_back(
     conn: Any, decisions: Sequence[dict[str, Any]], batch: Sequence[Mapping[str, Any]], *, run_id: str,
-    source: Mapping[str, Any],
+    source: Mapping[str, Any], dry_run: bool = False,
 ) -> list[dict[str, Any]]:
     """Create the review items for decisions strict provenance holds back; returns the new ones.
 
@@ -652,11 +666,12 @@ def _hold_back(
         }
         if source.get("project") is not None:
             props["sourceProject"] = source["project"]
-        conn.execute("MERGE (h:HeldBack {id: $id}) ON CREATE SET h += $props", {"id": held_id, "props": props})
-        conn.execute(
-            "MATCH (h:HeldBack {id: $id}), (ep:Episode {id: $ep}) MERGE (h)-[:FROM]->(ep)",
-            {"id": held_id, "ep": source["id"]},
-        )
+        if not dry_run:
+            conn.execute("MERGE (h:HeldBack {id: $id}) ON CREATE SET h += $props", {"id": held_id, "props": props})
+            conn.execute(
+                "MATCH (h:HeldBack {id: $id}), (ep:Episode {id: $ep}) MERGE (h)-[:FROM]->(ep)",
+                {"id": held_id, "ep": source["id"]},
+            )
         created.append(
             {
                 "id": held_id, "text": d["text"], "scope": d["scope"], "topic": d["topic"],

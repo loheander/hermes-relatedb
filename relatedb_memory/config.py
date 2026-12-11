@@ -29,6 +29,7 @@ DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_PREFETCH_TOP_K = 8
 DEFAULT_AUTO_EXTRACT = True
 DEFAULT_CAPTURED_SHARE = 0.5
+DEFAULT_OBSERVATION_SHARE = 0.25
 DEFAULT_DEDUPE = True
 DEFAULT_DEDUPE_THRESHOLD = 0.92
 DEFAULT_MIRROR_BUILTIN_MEMORY = True
@@ -53,6 +54,7 @@ ENV_VARS = {
     "prefetch_top_k": "RELATEDB_PREFETCH_TOP_K",
     "auto_extract": "RELATEDB_AUTO_EXTRACT",
     "captured_share": "RELATEDB_CAPTURED_SHARE",
+    "observation_share": "RELATEDB_OBSERVATION_SHARE",
     "dedupe": "RELATEDB_DEDUPE",
     "dedupe_threshold": "RELATEDB_DEDUPE_THRESHOLD",
     "mirror_builtin_memory": "RELATEDB_MIRROR_BUILTIN_MEMORY",
@@ -78,6 +80,7 @@ class RelateDBConfig:
     prefetch_top_k: int = DEFAULT_PREFETCH_TOP_K
     auto_extract: bool = DEFAULT_AUTO_EXTRACT
     captured_share: float = DEFAULT_CAPTURED_SHARE
+    observation_share: float = DEFAULT_OBSERVATION_SHARE
     dedupe: bool = DEFAULT_DEDUPE
     dedupe_threshold: float = DEFAULT_DEDUPE_THRESHOLD
     mirror_builtin_memory: bool = DEFAULT_MIRROR_BUILTIN_MEMORY
@@ -250,6 +253,7 @@ def resolve_config(
     top_k_raw = pick("prefetch_top_k")
     auto_raw = pick("auto_extract")
     share_raw = pick("captured_share")
+    obs_share_raw = pick("observation_share")
     dedupe_raw = pick("dedupe")
     dedupe_thr_raw = pick("dedupe_threshold")
     mirror_raw = pick("mirror_builtin_memory")
@@ -266,6 +270,11 @@ def resolve_config(
         prefetch_top_k=DEFAULT_PREFETCH_TOP_K if top_k_raw is None else _parse_top_k(top_k_raw),
         auto_extract=DEFAULT_AUTO_EXTRACT if auto_raw is None else _parse_bool(auto_raw, "auto_extract"),
         captured_share=DEFAULT_CAPTURED_SHARE if share_raw is None else _parse_share(share_raw),
+        observation_share=(
+            DEFAULT_OBSERVATION_SHARE
+            if obs_share_raw is None
+            else _parse_share(obs_share_raw, "observation_share")
+        ),
         dedupe=DEFAULT_DEDUPE if dedupe_raw is None else _parse_bool(dedupe_raw, "dedupe"),
         dedupe_threshold=(
             DEFAULT_DEDUPE_THRESHOLD
@@ -306,6 +315,7 @@ _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
     "prefetch_top_k": lambda v, k: _parse_top_k(v, k),
     "auto_extract": _parse_bool,
     "captured_share": _parse_share,
+    "observation_share": lambda v, k: _parse_share(v, k),
     "dedupe": _parse_bool,
     "dedupe_threshold": lambda v, k: _parse_share(v, k),
     "mirror_builtin_memory": _parse_bool,

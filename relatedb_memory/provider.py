@@ -20,6 +20,7 @@ from typing import Any
 from . import config as _config
 from .embedder import Embedder, get_embedder
 from .schema import CAPTURED_ORIGINS as _CAPTURED_ORIGINS
+from .schema import OBSERVATION_ORIGINS as _OBSERVATION_ORIGINS
 from .store import RelateStore
 
 _LOG = logging.getLogger(__name__)
@@ -274,6 +275,12 @@ def _format_recall_block(hits: list[dict[str, Any]]) -> str:
             if origin in _CAPTURED_ORIGINS:
                 label += " transcript, unconfirmed"
             meta.append(label)
+        if hit.get("kind") and hit.get("origin") in _OBSERVATION_ORIGINS:
+            meta.append(f"kind={hit['kind']}")
+            if hit.get("speaker"):
+                meta.append(f"speaker={hit['speaker']}")
+            if hit.get("support"):
+                meta.append(f"support={hit['support']}")
         if (hit.get("seen") or 0) > 1:
             meta.append(f"seen={hit['seen']}")
         if hit.get("replaced"):
@@ -378,7 +385,13 @@ class RelateDBMemoryProvider(_Base):
         def _worker() -> None:
             try:
                 vec = getattr(embedder, "embed_query", embedder.embed_one)(query)
-                hits = store.vector_recall(vec, k=top_k, captured_share=self._config.captured_share, dedupe=self._config.dedupe)
+                hits = store.vector_recall(
+                    vec,
+                    k=top_k,
+                    captured_share=self._config.captured_share,
+                    dedupe=self._config.dedupe,
+                    observation_share=self._config.observation_share,
+                )
             except Exception:
                 return
             with self._prefetch_lock:
@@ -421,6 +434,7 @@ class RelateDBMemoryProvider(_Base):
                 k=self._config.prefetch_top_k,
                 captured_share=self._config.captured_share,
                 dedupe=self._config.dedupe,
+                observation_share=self._config.observation_share,
             )
 
         if not hits:
@@ -757,6 +771,9 @@ class RelateDBMemoryProvider(_Base):
                 k=k,
                 captured_share=self._config.captured_share if self._config else _config.DEFAULT_CAPTURED_SHARE,
                 dedupe=self._config.dedupe if self._config else _config.DEFAULT_DEDUPE,
+                observation_share=(
+                    self._config.observation_share if self._config else _config.DEFAULT_OBSERVATION_SHARE
+                ),
             )
             return json.dumps({"results": hits}, default=str)
 
@@ -899,6 +916,14 @@ class RelateDBMemoryProvider(_Base):
                 "key": "captured_share",
                 "description": "Largest share of recalled facts that captured turns may fill (0 to 1)",
                 "default": _config.DEFAULT_CAPTURED_SHARE,
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+            },
+            {
+                "key": "observation_share",
+                "description": "Largest share of recalled facts that Dream Mode observations may fill (0 to 1)",
+                "default": _config.DEFAULT_OBSERVATION_SHARE,
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1,

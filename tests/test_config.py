@@ -420,3 +420,11 @@ def test_dream_fallback_offered_in_setup_and_dashboard(plugin_module, schema_mod
     dashboard = {f.key: f for f in schema_module.CONFIG_SCHEMA.fields}["dream_fallback"]
     assert dashboard.default == cfg.DEFAULT_DREAM_FALLBACK and dashboard.group == "Dream Mode"
     assert {o.value for o in dashboard.options} == set(cfg.DREAM_FALLBACK_MODES)
+
+
+def test_observation_share_default_env_and_validation(tmp_path):
+    assert resolve(tmp_path, {}).observation_share == cfg.DEFAULT_OBSERVATION_SHARE == 0.25
+    assert resolve(tmp_path, {"RELATEDB_OBSERVATION_SHARE": "0.5"}).observation_share == 0.5
+    for bad in ("2", "-0.1", "lots"):
+        with pytest.raises(ValueError, match="observation_share"):
+            resolve(tmp_path, {"RELATEDB_OBSERVATION_SHARE": bad})

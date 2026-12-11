@@ -31,6 +31,7 @@ class _Fact:
     slot: str | None
     origin: str
     recorded_at: str
+    kind: str | None = None  # an observation's kind (ADR-0011); None for any other fact
 
 
 def validate_threshold(value: Any) -> float:
@@ -46,7 +47,9 @@ def _explicit_slot(slot: str | None) -> str | None:
 
 
 def _compatible(a: _Fact, b: _Fact) -> bool:
-    """Facts in different explicit slots are never merged."""
+    """Facts in different explicit slots are never merged; an observation only meets its own kind."""
+    if a.kind != b.kind:
+        return False
     sa, sb = _explicit_slot(a.slot), _explicit_slot(b.slot)
     return sa is None or sb is None or sa == sb
 
@@ -61,14 +64,14 @@ def _load_fact(conn: Any, fact_id: str) -> _Fact | None:
         conn.execute(
             "MATCH (f:Fact {id: $id}) WHERE f.closedAt IS NULL AND f.embedding IS NOT NULL "
             "OPTIONAL MATCH (f)-[:FROM]->(ep:Episode) "
-            "RETURN f.id AS id, f.slot AS slot, f.origin AS origin, f.recordedAt AS at, ep.kind AS kind",
+            "RETURN f.id AS id, f.slot AS slot, f.origin AS origin, f.recordedAt AS at, f.kind AS okind, ep.kind AS kind",
             {"id": fact_id},
         )
     )
     if not rows:
         return None
     r = rows[0]
-    return _Fact(r["id"], r["slot"], r["origin"] or origin_for_episode_kind(r["kind"]), r["at"] or "")
+    return _Fact(r["id"], r["slot"], r["origin"] or origin_for_episode_kind(r["kind"]), r["at"] or "", r["okind"])
 
 
 def _neighbours(conn: Any, fact_id: str, threshold: float, top_n: int) -> dict[str, tuple[_Fact, float]]:
@@ -79,7 +82,7 @@ def _neighbours(conn: Any, fact_id: str, threshold: float, top_n: int) -> dict[s
         "WHERE g.closedAt IS NULL LIMIT $n) SCORE AS score "
         "OPTIONAL MATCH (g)-[:FROM]->(ep:Episode) "
         "RETURN g.id AS id, g.slot AS slot, g.origin AS origin, g.recordedAt AS at, "
-        "ep.kind AS kind, score",
+        "g.kind AS okind, ep.kind AS kind, score",
         {"id": fact_id, "n": top_n + 1},
     )
     out: dict[str, tuple[_Fact, float]] = {}
@@ -87,7 +90,7 @@ def _neighbours(conn: Any, fact_id: str, threshold: float, top_n: int) -> dict[s
         if r["id"] == fact_id or r["score"] < threshold or r["id"] in out:
             continue
         out[r["id"]] = (
-            _Fact(r["id"], r["slot"], r["origin"] or origin_for_episode_kind(r["kind"]), r["at"] or ""),
+            _Fact(r["id"], r["slot"], r["origin"] or origin_for_episode_kind(r["kind"]), r["at"] or "", r["okind"]),
             float(r["score"]),
         )
     return out
@@ -138,10 +141,10 @@ def plan_links(
         for r in conn.execute(
             "MATCH (f:Fact) WHERE f.closedAt IS NULL AND f.embedding IS NOT NULL "
             "OPTIONAL MATCH (f)-[:FROM]->(ep:Episode) "
-            "RETURN f.id AS id, f.slot AS slot, f.origin AS origin, f.recordedAt AS at, ep.kind AS kind"
+            "RETURN f.id AS id, f.slot AS slot, f.origin AS origin, f.recordedAt AS at, f.kind AS okind, ep.kind AS kind"
         ):
             facts.setdefault(
-                r["id"], _Fact(r["id"], r["slot"], r["origin"] or origin_for_episode_kind(r["kind"]), r["at"] or "")
+                r["id"], _Fact(r["id"], r["slot"], r["origin"] or origin_for_episode_kind(r["kind"]), r["at"] or "", r["okind"])
             )
     else:
         seeds: set[str] = set()

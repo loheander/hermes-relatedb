@@ -1,7 +1,7 @@
 # ADR-0011: Typed, source-linked observations derived from captured turns
 
-- Status: Proposed
-- Date: 2026-11-22
+- Status: Accepted
+- Date: 2026-12-11
 - Relates to: ADR-0001, ADR-0007, ADR-0008
 
 ## Context

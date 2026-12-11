@@ -584,6 +584,42 @@ class RelateDBMemoryProvider(_Base):
 
         return scoped.approve_proposal(self, proposal_id)
 
+    def dream_held_back(self) -> list[dict[str, Any]]:
+        """The decisions strict provenance held back for review (ADR-0018), pending first.
+
+        ``{"id", "text", "scope", "reason", "status", ...}``: ``scope`` is the project the model named,
+        ``reason`` is ``scope_unverified``, ``status`` is ``pending``, ``approved``, ``reassigned``,
+        ``rejected`` or ``superseded`` (an older item resolved by a newer confirmed one). They stay
+        reviewable when ``dream_strict_provenance`` is turned off, and are never recalled.
+        """
+        from . import heldback
+
+        return heldback.list_held_back(self.store)
+
+    def approve_held_back(self, held_id: str) -> dict[str, Any]:
+        """Store a held back decision in the project the model named. Raises ``KeyError`` or ``ValueError``."""
+        from . import heldback
+
+        return heldback.approve(self, held_id)
+
+    def reassign_held_back(self, held_id: str, project: str) -> dict[str, Any]:
+        """Store a held back decision in any valid project scope the user chooses (ADR-0018)."""
+        from . import heldback
+
+        return heldback.reassign(self, held_id, project)
+
+    def reject_held_back(self, held_id: str) -> dict[str, Any]:
+        """Discard a held back decision; it is never recalled."""
+        from . import heldback
+
+        return heldback.reject(self, held_id)
+
+    def approve_held_back_episode(self, episode_id: str) -> list[dict[str, Any]]:
+        """Approve all pending held back decisions of one source episode, as ``approve_held_back`` does each."""
+        from . import heldback
+
+        return heldback.approve_episode(self, episode_id)
+
     def dream_context(self) -> str:
         """The maintained context for this session's scope, within ``dream_context_chars`` (ADR-0013).
 
@@ -1179,6 +1215,15 @@ class RelateDBMemoryProvider(_Base):
                     "recall them as unconfirmed inferences (needs dream; calls the model once more per run)"
                 ),
                 "default": _config.DEFAULT_DREAM_PATTERNS,
+                "type": "boolean",
+            },
+            {
+                "key": "dream_strict_provenance",
+                "description": (
+                    "Strict provenance: store a Dream Mode project decision only when the project the model names "
+                    "matches the project of its source conversation; otherwise hold it back for review"
+                ),
+                "default": _config.DEFAULT_DREAM_STRICT_PROVENANCE,
                 "type": "boolean",
             },
             {

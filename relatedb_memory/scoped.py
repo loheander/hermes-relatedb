@@ -8,8 +8,10 @@ receives ``{"observations": [{"scope", "kind", "topic", "text"}]}``:
   time of the newest episode of the batch, so the bitemporal supersession of ADR-0001 gives
   "latest wins within a scope" and ``relatedb_as_of`` keeps the earlier one readable. A decision
   with no scope is rejected as ``scope_missing`` and recorded in the ``rejected`` list of the
-  run's ``(:DreamRun)``; it is never stored, recalled or proposed. Version 1 trusts the scope the
-  model names (strict provenance is #68);
+  run's ``(:DreamRun)``; it is never stored, recalled or proposed. By default the scope the model names
+  is trusted. With ``dream_strict_provenance`` on (ADR-0018) a decision is stored only when that scope
+  equals the project of its source episodes; any other decision is held back as a review item
+  (``relatedb_memory.heldback``), listed in the run's ``heldBack``, and is never stored or recalled;
 - a ``preference`` has no scope. It becomes a pending ``(:ProfileProposal)`` for ``USER.md``,
   which only ``approve_proposal`` writes.
 
@@ -33,6 +35,7 @@ from typing import Any
 
 from . import config as _config
 from . import dream as _dream
+from . import heldback as _heldback
 from . import strict as _strict
 from .embedder import Embedder, format_vector
 from .store import DECISION_SLOT_PREFIX, RelateStore, decision_slot
@@ -332,7 +335,8 @@ def _select_pending(store: RelateStore, limit: int) -> list[dict[str, Any]]:
     return store.run(
         "MATCH (ep:Episode) "
         "WHERE NOT EXISTS { MATCH (r:DreamRun)-[:PROCESSED]->(ep) WHERE r.mode = $mode AND r.outcome = 'completed' } "
-        "RETURN ep.id AS id, ep.at AS at, ep.text AS text ORDER BY ep.at, ep.id LIMIT $limit",
+        "RETURN ep.id AS id, ep.at AS at, ep.text AS text, ep.project AS project "
+        "ORDER BY ep.at, ep.id LIMIT $limit",
         mode=SCOPED_RUN_MODE,
         limit=int(limit),
     )
@@ -434,7 +438,7 @@ def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) ->
         if not _dream.same_route(route.provider, route.model, provider_name, model_name, route.fallback_chain):
             answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
         every, decisions, preferences, rejected = validate_observations(getattr(answer, "parsed", None))
-        applied, rejected, held_back = _publish(
+        applied, rejected, held_back, held = _publish(
             store, provider, props_for=props_for, batch=batch, revision=revision,
             decisions=decisions, preferences=preferences, rejected=rejected, answered=answered, every=every,
             embedder=embedder,
@@ -453,7 +457,12 @@ def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) ->
     done = f"Processed {len(batch_ids)} episodes."
     if held_back:
         done += " Decisions made stale by a change during the pass leave the batch pending; the next pass re-evaluates them."
-    return {"outcome": "completed", "run_id": run_id, "applied": applied, "rejected": rejected, "message": done}
+    if held:
+        done += f" Held back {len(held)} decision(s) for review: their project is not verified."
+    return {
+        "outcome": "completed", "run_id": run_id, "applied": applied, "rejected": rejected, "held_back": held,
+        "message": done,
+    }
 
 
 def _publish(
@@ -469,8 +478,12 @@ def _publish(
     answered: Mapping[str, Any],
     every: Sequence[Any],
     embedder: Embedder,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, list[dict[str, Any]]]:
     """Write decisions, proposals and the ``DreamRun`` in one transaction.
+
+    With ``dream_strict_provenance`` on, a decision whose named project differs from the project of the
+    episodes read is not written: it becomes a ``(:HeldBack)`` item and is listed in the run's ``heldBack``.
+    Returns ``(applied, rejected, stale, held_back)``.
 
     Every decision is stamped with the time of the newest episode of the batch. A decision refused as
     ``stale_revision`` leaves the whole batch unprocessed, so the next pass reads it again; the
@@ -479,6 +492,18 @@ def _publish(
     newest = batch[-1]
     at = newest["at"]
     batch_ids = [row["id"] for row in batch]
+    strict_provenance = provider.config.dream_strict_provenance
+    episode_projects = [row.get("project") for row in batch]
+    to_hold: list[dict[str, Any]] = []
+    if strict_provenance:
+        trusted: list[dict[str, Any]] = []
+        for d in decisions:
+            cause = _heldback.classify(d["scope"], episode_projects)
+            if cause is None:
+                trusted.append(d)
+            else:
+                to_hold.append({**d, "cause": cause})
+        decisions = trusted
     prepared = [
         {
             **d,
@@ -492,12 +517,14 @@ def _publish(
     applied: list[dict[str, Any]] = []
     final_rejected: list[dict[str, Any]] = []
     held_back: list[bool] = []
+    held_items: list[dict[str, Any]] = []
     props: dict[str, Any] = props_for("completed", extra=answered, proposals=list(every))
 
     def _op(conn: Any) -> None:
         applied.clear()
         final_rejected[:] = rejected
         held_back.clear()
+        held_items[:] = _hold_back(conn, to_hold, batch, run_id=props["id"], source=newest)
         plans: list[tuple[dict[str, Any], str | None]] = []
         for d in prepared:
             reason, equal = _assess_decision(conn, d["slot"], d["text"], at, revision)
@@ -573,6 +600,8 @@ def _publish(
         processed = [] if held_back else [row["id"] for row in batch]
         props["applied"] = json.dumps(applied)
         props["rejected"] = json.dumps(final_rejected)
+        if strict_provenance:
+            props["heldBack"] = json.dumps(held_items)
         props["finishedAt"] = _dream._now()
         _dream._write_run_op(props, processed)(conn)
         for fact_id in created:
@@ -588,4 +617,50 @@ def _publish(
 
     with store.transaction():
         store.submit(_op)
-    return list(applied), list(final_rejected), bool(held_back)
+    return list(applied), list(final_rejected), bool(held_back), list(held_items)
+
+
+def _hold_back(
+    conn: Any, decisions: Sequence[dict[str, Any]], batch: Sequence[Mapping[str, Any]], *, run_id: str,
+    source: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Create the review items for decisions strict provenance holds back; returns the new ones.
+
+    A proposal is created once: an item for the same slot and text from an episode still in the batch
+    (a batch re-read after a stale pass, whatever its newest episode) is not created again.
+    """
+    batch_ids = [row["id"] for row in batch]
+    created: list[dict[str, Any]] = []
+    for d in decisions:
+        norm = normalise_text(d["text"])
+        slot = decision_slot(d["scope"], d["topic"])
+        if any(
+            r["norm"] == norm
+            for r in _dream._rows(
+                conn,
+                "MATCH (h:HeldBack) WHERE h.slot = $slot AND h.sourceEpisode IN $eps RETURN h.normText AS norm",
+                slot=slot, eps=batch_ids,
+            )
+        ):
+            continue
+        held_id = _heldback.item_id(d["scope"], d["topic"], norm, source["id"])
+        props: dict[str, Any] = {
+            "text": d["text"], "normText": norm, "scope": d["scope"], "topic": d["topic"], "slot": slot,
+            "reason": _heldback.SCOPE_UNVERIFIED, "cause": d["cause"], "status": _heldback.PENDING,
+            "sourceEpisode": source["id"], "at": source["at"], "createdAt": _dream._now(), "runId": run_id,
+        }
+        if source.get("project") is not None:
+            props["sourceProject"] = source["project"]
+        conn.execute("MERGE (h:HeldBack {id: $id}) ON CREATE SET h += $props", {"id": held_id, "props": props})
+        conn.execute(
+            "MATCH (h:HeldBack {id: $id}), (ep:Episode {id: $ep}) MERGE (h)-[:FROM]->(ep)",
+            {"id": held_id, "ep": source["id"]},
+        )
+        created.append(
+            {
+                "id": held_id, "text": d["text"], "scope": d["scope"], "topic": d["topic"],
+                "reason": _heldback.SCOPE_UNVERIFIED, "cause": d["cause"], "source_episode": source["id"],
+                "source_project": source.get("project"),
+            }
+        )
+    return created

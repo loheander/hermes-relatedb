@@ -180,6 +180,18 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             group="Dream Mode",
         ),
         ProviderField(
+            key="dream_strict_provenance",
+            label="Strict provenance for project decisions",
+            kind=KIND_BOOL,
+            default="false",
+            description=(
+                "Store a Dream Mode project decision only when the project the model names matches the project "
+                "of the session that recorded its source conversation. Anything else is held back for you to "
+                "approve, reassign or reject, and is not recalled until you do. Off by default."
+            ),
+            group="Dream Mode",
+        ),
+        ProviderField(
             key="dream_pattern_min_episodes",
             label="Pattern minimum episodes",
             kind=KIND_NUMBER,

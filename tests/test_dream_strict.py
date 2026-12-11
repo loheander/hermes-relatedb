@@ -180,6 +180,41 @@ def test_self_test_fails_when_another_plugin_overrides_the_guard(hermes):
     assert "overrides" in strict.self_test(_route())
 
 
+def _competing_hook(only_status):
+    """A plugin hook registered before the guard that allows fallback for one error class only."""
+
+    def hook(**kw):
+        if kw.get("status_code") == only_status:
+            return {"reason": "rate_limit", "should_fallback": True}
+        return None
+
+    return hook
+
+
+@pytest.mark.parametrize("status,label", [(429, "429"), (None, "timeout"), (503, "503")])
+def test_self_test_probes_each_error_class(hermes, status, label):
+    hermes.register_hook(strict.CLASSIFICATION_HOOK, _competing_hook(status))
+    hermes.register_hook(strict.CLASSIFICATION_HOOK, strict.classification_guard)
+    failure = strict.self_test(_route())
+    assert "overrides" in failure and f"for a {label} error" in failure
+    assert strict.guarantee(_route()).kind == strict.NONE
+
+
+def test_self_test_passes_only_when_all_error_classes_decline_fallback(hermes):
+    hermes.register_hook(strict.CLASSIFICATION_HOOK, strict.classification_guard)
+    assert strict.self_test(_route()) is None
+
+
+def test_strict_run_refuses_with_no_guarantee_when_a_plugin_wins_for_429(hermes):
+    from relatedb_memory import dream
+
+    hermes.register_hook(strict.CLASSIFICATION_HOOK, _competing_hook(429))
+    hermes.register_hook(strict.CLASSIFICATION_HOOK, strict.classification_guard)
+    reason, message = dream._strict_refusal(_route())
+    assert reason == "no_guarantee"
+    assert "429" in message
+
+
 def test_guarantee_is_none_without_hermes(monkeypatch):
     monkeypatch.setattr(strict, "hermes_api", lambda: None)
     assert strict.guarantee(_route()).kind == strict.NONE

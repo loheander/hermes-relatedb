@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Recall's scope widening (`_scoped_candidates`) now searches id, slot and score only and fetches the heavy columns once for the surviving ids, and its exhaustion check counts index hits, so a fact without a FROM edge no longer stops it early (#102).
 - `relatedb_as_of` and `relatedb_provenance` now apply the recall scope rule, so a session no longer reads decisions or patterns of another project through them. `relatedb_cypher` is documented, in its tool description, as an unscoped admin tool (ADR-0019). The slot prefixes `dream/` and `pattern/` are reserved: `relatedb_remember`, `relatedb_correct` and `relatedb_forget` reject them. With Dream Mode off and no scoped data nothing changes (#97, ADR-0019 proposed).
 - A pattern the user closed with `relatedb_forget` or replaced with a write in its slot is marked `closedByUser` and is no longer proposed again with the same text (`previously_closed`); patterns closed by lost support can still be inferred again. ADR-0014 records that `dream --rollback` closes only the facts a run created and does not undo support updates or retirements (#100).
 - A pattern pass whose support refresh raises now records a `failed` `DreamRun` with the error and applies nothing, instead of escaping with no record (#99, ADR-0009).

@@ -26,8 +26,8 @@ import os
 import tempfile
 import unicodedata
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -167,36 +167,75 @@ def user_md_entries(home: str | os.PathLike[str]) -> list[str]:
     return [entry.strip() for entry in content.split(USER_MD_ENTRY_DELIMITER) if entry.strip()]
 
 
+class UserMdConflict(RuntimeError):
+    """``USER.md`` kept changing under a read-modify-write, so nothing was written."""
+
+
+try:  # POSIX advisory locks; elsewhere only the compare-and-swap protects the file.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover
+    _fcntl = None  # type: ignore[assignment]
+
+
+@contextmanager
+def _user_md_lock(path: Path) -> Iterator[None]:
+    """Hold an exclusive advisory lock on ``USER.md.lock``, the sidecar Hermes' memory tool locks too."""
+    if _fcntl is None:  # pragma: no cover
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a+") as lock:
+        _fcntl.flock(lock, _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            _fcntl.flock(lock, _fcntl.LOCK_UN)
+
+
+def _read_user_md(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
 def append_user_md(home: str | os.PathLike[str], text: str) -> bool:
     """Add ``text`` as a new entry of ``USER.md``; False when an equal entry is already there.
 
     Equal means equal after ``normalise_text``. Entries are separated as Hermes separates them.
-    The file is replaced atomically, so a reader never sees half an entry.
+    The read-modify-write runs under an exclusive lock on ``USER.md.lock`` and is a compare-and-swap:
+    just before the atomic replace the file is read again, and when it no longer holds what the
+    new content was built from (a writer that does not take the lock), the append is redone once on
+    the fresh content. If it changed again, ``UserMdConflict`` is raised and nothing is written.
     """
     path = user_md_path(home)
     wanted = normalise_text(text)
-    if any(normalise_text(entry) == wanted for entry in user_md_entries(home)):
-        return False
-    try:
-        existing = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        existing = ""
     body = text.strip()
-    content = (
-        f"{existing.rstrip()}\n{USER_MD_ENTRY_DELIMITER}\n{body}\n" if existing.strip() else f"{body}\n"
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".USER.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        if path.exists():
-            os.chmod(tmp, path.stat().st_mode & 0o777)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    return True
+    with _user_md_lock(path):
+        for _attempt in range(2):
+            existing = _read_user_md(path)
+            entries = [e.strip() for e in existing.split(USER_MD_ENTRY_DELIMITER) if e.strip()]
+            if any(normalise_text(entry) == wanted for entry in entries):
+                return False
+            content = (
+                f"{existing.rstrip()}\n{USER_MD_ENTRY_DELIMITER}\n{body}\n" if existing.strip() else f"{body}\n"
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".USER.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                if _read_user_md(path) != existing:
+                    Path(tmp).unlink(missing_ok=True)
+                    continue
+                if path.exists():
+                    os.chmod(tmp, path.stat().st_mode & 0o777)
+                os.replace(tmp, path)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
+            return True
+    raise UserMdConflict("USER.md changed while it was being updated; nothing was written, try again")
 
 
 # -- proposals -----------------------------------------------------------------
@@ -217,7 +256,8 @@ def list_proposals(store: RelateStore) -> list[dict[str, Any]]:
 def approve_proposal(provider: Any, proposal_id: str) -> dict[str, Any]:
     """Write an approved proposal to ``USER.md`` and mirror it as an unscoped fact (the only write path).
 
-    Approving an approved proposal changes nothing. Raises ``KeyError`` for an unknown id.
+    Approving an approved proposal changes nothing. Raises ``KeyError`` for an unknown id and
+    ``UserMdConflict`` when ``USER.md`` keeps changing; the proposal then stays pending.
     """
     store: RelateStore = provider.store
     rows = store.run(

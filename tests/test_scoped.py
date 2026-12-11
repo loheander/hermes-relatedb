@@ -1,0 +1,214 @@
+"""Unit tests for scoped decisions, USER.md proposals and the context budget (ADR-0013)."""
+
+from __future__ import annotations
+
+import pytest
+
+from relatedb_memory import config as cfg
+from relatedb_memory import scoped
+from relatedb_memory.embedder import FakeEmbedder
+from relatedb_memory.provider import RelateDBMemoryProvider
+from relatedb_memory.store import decision_slot, visible_in_scope
+
+DIM = 4
+T0 = "2026-03-01T10:00:00Z"
+
+
+@pytest.fixture
+def provider(tmp_path):
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM))
+    yield p
+    p.shutdown()
+
+
+def _decide(provider, scope, topic, text, at=T0, fid=None):
+    emb = provider.embedder
+    ep = f"ep-{fid or text}"
+    provider.store.record_episode(episode_id=ep, session="s", kind="message", at=at, text=text)
+    provider.store.record_fact(
+        fact_id=fid or f"f-{text}", text=text, slot=decision_slot(scope, topic), valid_from=at, recorded_at=at,
+        episode_id=ep, embedding=emb.embed_one(text), origin="dream",
+    )
+
+
+def _resolve(home, env):
+    return cfg.resolve_config(home, env_get=env.get)
+
+
+def test_visible_in_scope_rules():
+    assert visible_in_scope("billing/db", None) and visible_in_scope(None, "a")
+    assert visible_in_scope("dream/a/db", "a")
+    assert not visible_in_scope("dream/a/db", "b") and not visible_in_scope("dream/a/db", None)
+    assert not visible_in_scope("dream/ab/db", "a")  # a prefix of the name is not the scope
+
+
+def test_normalise_text_nfc_casefold_whitespace():
+    assert scoped.normalise_text("  Café   Au  Lait ") == scoped.normalise_text("CAFÉ au lait")
+    assert scoped.normalise_text("Straße") == scoped.normalise_text("STRASSE")
+    assert scoped.normalise_text("a b") != scoped.normalise_text("ab")
+
+
+def test_validate_observations_rejects_scope_missing_and_scoped_preference():
+    parsed = {
+        "observations": [
+            {"scope": None, "kind": "decision", "topic": "db", "text": "x"},
+            {"scope": "  ", "kind": "decision", "topic": "db", "text": "x"},
+            {"kind": "decision", "topic": "db", "text": "x"},
+            {"scope": "a/b", "kind": "decision", "topic": "db", "text": "x"},
+            {"scope": "a", "kind": "decision", "topic": " ", "text": "x"},
+            {"scope": "a", "kind": "preference", "topic": "s", "text": "x"},
+            {"scope": "a", "kind": "decision", "topic": "db", "text": "x", "extra": 1},
+            {"scope": "a", "kind": "decision", "topic": " The  DB ", "text": " use pg "},
+            {"scope": None, "kind": "preference", "topic": "s", "text": " concise "},
+        ]
+    }
+    every, decisions, preferences, rejected = scoped.validate_observations(parsed)
+    assert len(every) == 9 and len(rejected) == 7
+    assert [r["reason"] for r in rejected][:3] == [scoped.SCOPE_MISSING] * 3
+    assert decisions == [{"scope": "a", "topic": "the db", "text": "use pg"}]
+    assert preferences == [{"text": "concise"}]
+
+
+def test_validate_observations_rejects_open_shape():
+    with pytest.raises(ValueError):
+        scoped.validate_observations({"observations": [], "x": 1})
+
+
+def test_scope_config_and_provider_resolution(tmp_path):
+    assert _resolve(tmp_path, {}).project is None
+    assert _resolve(tmp_path, {"RELATEDB_PROJECT": " project-a "}).project == "project-a"
+    for bad in ("a/b", "a\nb"):
+        with pytest.raises(ValueError, match="project"):
+            _resolve(tmp_path, {"RELATEDB_PROJECT": bad})
+    assert _resolve(tmp_path, {}).dream_context_chars == 2000
+    assert _resolve(tmp_path, {"RELATEDB_DREAM_CONTEXT_CHARS": "400"}).dream_context_chars == 400
+    with pytest.raises(ValueError, match="dream_context_chars"):
+        _resolve(tmp_path, {"RELATEDB_DREAM_CONTEXT_CHARS": "0"})
+
+
+def test_explicit_project_beats_env_and_workspace_is_ignored(tmp_path, monkeypatch):
+    monkeypatch.setenv("RELATEDB_PROJECT", "from-env")
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), agent_workspace="/work/x")
+    assert p.scope == "from-env"
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), project="explicit")
+    assert p.scope == "explicit"
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), project="bad/scope")
+    assert p.scope is None  # an invalid explicit value never falls back to another scope
+    p.shutdown()
+
+
+def test_recall_hides_other_scopes_and_unscoped_sees_no_decision(provider):
+    _decide(provider, "a", "db", "Billing uses PostgreSQL 16")
+    _decide(provider, "b", "db", "Billing uses MySQL")
+    vec = provider.embedder.embed_one("Which database does billing use?")
+    texts = lambda scope: {h["text"] for h in provider.store.vector_recall(vec, k=8, scope=scope)}
+    assert texts("a") == {"Billing uses PostgreSQL 16"}
+    assert texts("b") == {"Billing uses MySQL"}
+    assert texts(None) == set()
+
+
+def test_superseded_decision_has_no_replaces_annotation(provider):
+    _decide(provider, "a", "db", "Billing uses MySQL", at="2026-03-01T10:00:00Z")
+    _decide(provider, "a", "db", "Billing uses PostgreSQL 16", at="2026-03-08T10:00:00Z")
+    provider.initialize("s2", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder, project="a")
+    out = provider.prefetch("Which database does billing use?")
+    assert "PostgreSQL 16" in out and "MySQL" not in out and "replaces" not in out
+
+
+def test_append_user_md_entries_and_dedupe(tmp_path):
+    assert scoped.append_user_md(tmp_path, "Name: Lo") is True
+    assert scoped.append_user_md(tmp_path, "Prefers concise answers") is True
+    assert scoped.append_user_md(tmp_path, "  PREFERS   concise answers ") is False
+    assert scoped.user_md_entries(tmp_path) == ["Name: Lo", "Prefers concise answers"]
+
+
+def test_approve_unknown_proposal_raises_and_approve_is_idempotent(provider, tmp_path):
+    with pytest.raises(KeyError):
+        provider.approve_dream_proposal("nope")
+    provider.store.submit(
+        lambda conn: conn.execute(
+            "MERGE (p:ProfileProposal {id: 'up-1'}) SET p.text = 'Likes tea', p.status = 'pending', "
+            "p.target = 'USER.md', p.createdAt = '2026-03-01T10:00:00Z'"
+        )
+    )
+    assert [p["status"] for p in provider.dream_proposals()] == ["pending"]
+    provider.approve_dream_proposal("up-1")
+    provider.approve_dream_proposal("up-1")
+    assert scoped.user_md_entries(tmp_path) == ["Likes tea"]
+    assert provider.dream_proposals()[0]["status"] == "approved"
+
+
+def test_context_budget_drops_least_recent_first_and_counts_code_points(provider):
+    provider.initialize(
+        "s", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder, project="a"
+    )
+    _decide(provider, "a", "t1", "old ééé decision", at="2026-03-01T10:00:00Z")
+    _decide(provider, "a", "t2", "new decision", at="2026-03-08T10:00:00Z")
+    _decide(provider, "b", "t3", "other project decision", at="2026-03-09T10:00:00Z")
+    full = scoped.maintained_context(provider.store, "a", 1000)
+    assert full == "- old ééé decision\n- new decision"
+    assert "other project" not in full
+    assert scoped.maintained_context(provider.store, "a", len(full)) == full
+    assert scoped.maintained_context(provider.store, "a", len(full) - 1) == "- new decision"
+    assert scoped.maintained_context(provider.store, "a", 3) == ""
+    assert scoped.maintained_context(provider.store, None, 1000) == ""
+
+
+# -- the pass ------------------------------------------------------------------
+
+
+@pytest.fixture
+def ctx():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent / "e2e"))
+    from dream_support import FakePluginContext
+
+    fake = FakePluginContext()
+    fake.host_config["auxiliary"]["relatedb_consolidation"] = {"provider": "dream-cloud", "model": "dream-small"}
+    return fake
+
+
+def _episode(provider, n, at=T0):
+    provider.store.record_episode(episode_id=f"ep-{n}", session="s", kind="message", at=at, text="chat")
+
+
+def test_pass_refuses_without_a_chosen_model_and_calls_nothing(provider, ctx):
+    ctx.host_config["auxiliary"].pop("relatedb_consolidation")
+    _episode(provider, 1)
+    out = scoped.run_scoped_pass(ctx, provider)
+    assert out["outcome"] == "refused" and ctx.llm.calls == []
+    assert provider.store.run("MATCH (r:DreamRun) RETURN r.outcome AS o") == [{"o": "refused"}]
+
+
+def test_preference_already_in_user_md_or_proposed_is_not_proposed_again(provider, ctx, tmp_path):
+    scoped.append_user_md(tmp_path, "Prefers concise answers")
+    for n, text in enumerate(["  prefers CONCISE answers", "Likes tea", "likes   tea"], start=1):
+        _episode(provider, n, at=f"2026-03-0{n}T10:00:00Z")
+        ctx.llm.script({"observations": [{"scope": None, "kind": "preference", "topic": "s", "text": text}]})
+        assert scoped.run_scoped_pass(ctx, provider)["outcome"] == "completed"
+    assert [p["text"] for p in provider.dream_proposals()] == ["Likes tea"]
+
+
+def test_episodes_are_processed_once_and_decision_is_stamped_from_the_episode(provider, ctx):
+    _episode(provider, 1, at="2026-03-05T08:00:00Z")
+    ctx.llm.script({"observations": [{"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"}]})
+    assert scoped.run_scoped_pass(ctx, provider)["outcome"] == "completed"
+    assert scoped.run_scoped_pass(ctx, provider)["outcome"] == "skipped"
+    assert len(ctx.llm.calls) == 1
+    rows = provider.store.run("MATCH (f:Fact) WHERE f.slot = 'dream/a/db' RETURN f.validFrom AS v, f.recordedAt AS r")
+    assert rows == [{"v": "2026-03-05T08:00:00Z", "r": "2026-03-05T08:00:00Z"}]
+
+
+def test_decision_over_an_explicit_correction_is_rejected(provider, ctx):
+    _episode(provider, 1)
+    provider.handle_tool_call("relatedb_correct", {"slot": "dream/a/db", "text": "Billing uses Oracle"})
+    _episode(provider, 2, at="2026-03-09T10:00:00Z")
+    ctx.llm.script({"observations": [{"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"}]})
+    out = scoped.run_scoped_pass(ctx, provider)
+    assert [r["reason"] for r in out["rejected"]] == ["contradicts_explicit_correction"]
+    open_texts = provider.store.run("MATCH (f:Fact) WHERE f.slot = 'dream/a/db' AND f.closedAt IS NULL RETURN f.text AS t")
+    assert open_texts == [{"t": "Billing uses Oracle"}]

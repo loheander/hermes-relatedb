@@ -21,7 +21,7 @@ from . import config as _config
 from .embedder import Embedder, get_embedder
 from .schema import CAPTURED_ORIGINS as _CAPTURED_ORIGINS
 from .schema import OBSERVATION_ORIGINS as _OBSERVATION_ORIGINS
-from .store import RelateStore
+from .store import DECISION_SLOT_PREFIX, RelateStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -328,6 +328,7 @@ class RelateDBMemoryProvider(_Base):
         self._embedder: Embedder | None = None
         self._store: RelateStore | None = None
         self._prefetch_lock = threading.Lock()
+        self._scope: str | None = None
         self._sync_lock = threading.Lock()
         self._store_lock = threading.Lock()
         self._prefetch_thread: threading.Thread | None = None
@@ -379,6 +380,22 @@ class RelateDBMemoryProvider(_Base):
     def store(self) -> RelateStore:
         return self._ensure_store()
 
+    @property
+    def embedder(self) -> Embedder:
+        """The embedder of this profile; loaded on first use."""
+        if self._embedder is None:
+            self._embedder = get_embedder(self.config.embedding_model)
+        return self._embedder
+
+    def active_config(self) -> _config.RelateDBConfig | None:
+        """The resolved config once ``initialize`` bound a profile, else None."""
+        return self._config
+
+    @property
+    def scope(self) -> str | None:
+        """The session's project scope (ADR-0013); None when no project was configured."""
+        return self._scope
+
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         self._session_id = session_id
         self._agent_context = str(kwargs.get("agent_context", "primary"))
@@ -390,6 +407,24 @@ class RelateDBMemoryProvider(_Base):
         self._embedder = embedder
         if self._config is not None and self._embedder is None:
             self._embedder = get_embedder(self._config.embedding_model)
+        self._scope = self._resolve_scope(kwargs.get("project"))
+
+    def _resolve_scope(self, project: Any) -> str | None:
+        """The session scope from explicit configuration only (ADR-0013).
+
+        Order: the ``project=`` argument of ``initialize``, then ``project`` / ``RELATEDB_PROJECT``.
+        ``agent_workspace`` is never used. An invalid explicit value leaves the session unscoped,
+        which recalls no project decision.
+        """
+        if isinstance(project, str) and not project.strip():
+            project = None
+        if project is not None:
+            try:
+                return _config.parse_scope(project, "project")
+            except ValueError:
+                _LOG.warning("relatedb: ignoring invalid project %r; the session has no project scope", project)
+                return None
+        return self._config.project if self._config is not None else None
 
     def system_prompt_block(self) -> str:
         return _STATIC_SYSTEM_PROMPT
@@ -407,6 +442,7 @@ class RelateDBMemoryProvider(_Base):
         if embedder is None:
             return
         top_k = self._config.prefetch_top_k
+        scope = self._scope
 
         def _worker() -> None:
             try:
@@ -417,6 +453,7 @@ class RelateDBMemoryProvider(_Base):
                     captured_share=self._config.captured_share,
                     dedupe=self._config.dedupe,
                     observation_share=self._config.observation_share,
+                    scope=scope,
                 )
             except Exception:
                 return
@@ -461,14 +498,54 @@ class RelateDBMemoryProvider(_Base):
                 captured_share=self._config.captured_share,
                 dedupe=self._config.dedupe,
                 observation_share=self._config.observation_share,
+                scope=self._scope,
             )
 
         if not hits:
             self._last_recall_status = None
             return ""
+        self._mark_recalled(store, hits)
 
         self._last_recall_status = RecallStatus(provider_label=_config.PROVIDER_NAME, count=len(hits))
         return _format_recall_block(hits)
+
+    @staticmethod
+    def _mark_recalled(store: RelateStore, hits: list[dict[str, Any]]) -> None:
+        """Stamp the decisions a session recalled; they order the context budget (ADR-0013)."""
+        ids = [h["id"] for h in hits if (h.get("slot") or "").startswith(DECISION_SLOT_PREFIX)]
+        if not ids:
+            return
+        try:
+            store.mark_recalled(ids, _utc_now_iso())
+        except Exception:
+            _LOG.debug("relatedb: could not stamp recalled decisions", exc_info=True)
+
+    def dream_proposals(self) -> list[dict[str, Any]]:
+        """The ``USER.md`` proposals of Dream Mode, pending first: ``{"id", "target", "text", "status"}``."""
+        from . import scoped
+
+        return scoped.list_proposals(self.store)
+
+    def approve_dream_proposal(self, proposal_id: str) -> dict[str, Any]:
+        """Approve a proposal: the only path that writes ``USER.md`` (ADR-0013).
+
+        The text is appended to ``USER.md`` and mirrored as an unscoped fact, so it reaches
+        ``prefetch`` in every scope. Raises ``KeyError`` for an unknown id.
+        """
+        from . import scoped
+
+        return scoped.approve_proposal(self, proposal_id)
+
+    def dream_context(self) -> str:
+        """The maintained context for this session's scope, within ``dream_context_chars`` (ADR-0013).
+
+        Empty when Dream Mode is off.
+        """
+        if self._config is None or not self._config.dream:
+            return ""
+        from . import scoped
+
+        return scoped.maintained_context(self.store, self._scope, self._config.dream_context_chars)
 
     def recall_status(self) -> RecallStatus | None:
         return self._last_recall_status
@@ -1024,6 +1101,21 @@ class RelateDBMemoryProvider(_Base):
                 ),
                 "default": _config.DEFAULT_DREAM_FALLBACK,
                 "choices": list(_config.DREAM_FALLBACK_MODES),
+            },
+            {
+                "key": "dream_context_chars",
+                "description": "Most characters of the maintained Dream context per scope",
+                "default": _config.DEFAULT_DREAM_CONTEXT_CHARS,
+                "type": "integer",
+                "minimum": 1,
+            },
+            {
+                "key": "project",
+                "description": (
+                    "The project scope of this profile's sessions (no '/'); Dream Mode decisions are recalled "
+                    "only in their own project, and a session with no project sees none"
+                ),
+                "type": "string",
             },
         ]
 

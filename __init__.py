@@ -19,10 +19,11 @@ _LOG = logging.getLogger(__name__)
 
 def register(ctx) -> None:
     """Register a fresh provider instance per load (multi-profile multiplexing)."""
-    ctx.register_memory_provider(RelateDBMemoryProvider())
+    provider = RelateDBMemoryProvider()
+    ctx.register_memory_provider(provider)
     if callable(getattr(ctx, "register_idle_task", None)):
         try:
-            _dream.register(ctx)  # opt-in: registers nothing unless `dream` is true
+            _dream.register(ctx, provider)  # opt-in: registers nothing unless `dream` is true
         except Exception:
             _LOG.warning("relatedb: Dream Mode registration failed", exc_info=True)
     register_skill = getattr(ctx, "register_skill", None)

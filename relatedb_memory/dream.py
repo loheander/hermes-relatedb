@@ -35,6 +35,10 @@ checkpoint stays before the episodes it cites, so the next run re-evaluates it; 
 fact is an explicit user correction is never overwritten (``contradicts_explicit_correction``).
 ``rollback_run`` closes the facts a run derived and keeps the history.
 
+Scoped decisions and fresh-session context (ADR-0013): ``register(ctx, provider)`` schedules the
+scoped pass of ``relatedb_memory.scoped`` instead of the lifecycle, which stays available through
+the ``dream`` command.
+
 Strict route mode (ADR-0016, ``dream_fallback: refuse``): the run refuses before any
 call when the slot has a ``fallback_chain`` or when nothing prevents the implicit
 main-model fallback (``relatedb_memory.strict``). The call runs inside a Dream scope
@@ -1372,14 +1376,18 @@ def _register_auxiliary_task(ctx: Any) -> None:
         _LOG.debug("relatedb: auxiliary task %s already registered", TASK_KEY, exc_info=True)
 
 
-def register(ctx: Any, *, embedder: Embedder | None = None) -> None:
+def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None) -> None:
     """Register the auxiliary task and the idle task when ``dream`` is true.
 
     With ``dream_fallback: refuse`` the strict route hooks are registered whatever ``dream``
     says, so a manual run from this context has them (ADR-0016). With the defaults
     (``dream`` false, ``dream_fallback`` allow) nothing is registered.
+
+    With ``provider``, the memory provider that holds the store, the idle task runs the scoped pass
+    (``relatedb_memory.scoped``, ADR-0013) through that provider's store; without it, the idle task
+    runs the lifecycle of ADR-0009. The manual ``dream`` command always runs the lifecycle.
     """
-    config = _config.resolve_config(hermes_home())
+    config = _current_config(provider)
     if config.dream_fallback == "refuse":
         _strict.register_hooks(ctx)
     if not config.dream:
@@ -1387,8 +1395,15 @@ def register(ctx: Any, *, embedder: Embedder | None = None) -> None:
     _register_auxiliary_task(ctx)
 
     def _idle(_run: Any) -> str:
-        if not _config.resolve_config(hermes_home()).dream:
+        if not _current_config(provider).dream:
             return "Dream Mode is off."
+        if provider is not None:
+            if provider.active_config() is None:
+                return "Dream Mode waits for the memory provider to be initialized."
+            from . import scoped
+
+            outcome = scoped.run_scoped_pass(ctx, provider)
+            return f"{outcome['outcome']}: {outcome['message']}"
         result = run_dream(ctx, mode="scheduled", embedder=embedder)
         return f"{result.outcome}: {result.message}"
 
@@ -1398,3 +1413,10 @@ def register(ctx: Any, *, embedder: Embedder | None = None) -> None:
         interval_hours=config.dream_interval_hours,
         min_idle_hours=config.dream_min_idle_hours,
     )
+
+
+def _current_config(provider: Any) -> _config.RelateDBConfig:
+    """The provider's profile config once it is initialized, else the profile Hermes points at."""
+    active = getattr(provider, "active_config", None)
+    config = active() if callable(active) else None
+    return config if config is not None else _config.resolve_config(hermes_home())

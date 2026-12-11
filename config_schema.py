@@ -160,5 +160,21 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             ),
             group="Dream Mode",
         ),
+        ProviderField(
+            key="dream_context_chars",
+            label="Dream context size (characters)",
+            kind=KIND_NUMBER,
+            default="2000",
+            description="Most characters of the maintained Dream context per scope; the oldest, least recently recalled entries are dropped first.",
+            group="Dream Mode",
+        ),
+        ProviderField(
+            key="project",
+            label="Project scope",
+            kind=KIND_TEXT,
+            description="The project this profile's sessions belong to. Dream Mode decisions are recalled only in their own project; with no project a session sees no project decisions.",
+            placeholder="project-a",
+            group="Dream Mode",
+        ),
     ),
 )

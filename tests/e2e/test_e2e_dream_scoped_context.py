@@ -1,8 +1,8 @@
 """Acceptance scenarios for scoped decisions and fresh-session context (#59, part of #33).
 
 The scenarios live in ``features/dream_scoped_context.feature``; this module
-binds each step to the public seams only. It pins the contract proposed in
-ADR-0013 (Proposed); wording changes in the feature file are the review surface::
+binds each step to the public seams only. It pins the contract of
+ADR-0013 (Accepted); wording changes in the feature file are the review surface::
 
     dream.register(ctx, provider)              # registers idle task "relatedb-dream"
     ctx.fire_idle_task("relatedb-dream")       # one Dream Mode pass over recent episodes
@@ -39,6 +39,10 @@ SCOPED_TOPIC = "database"
 
 @pytest.fixture
 def world(tmp_path, fake_ctx, monkeypatch):
+    # Dream Mode is opt-in and refuses an unchosen model slot (ADR-0009, ADR-0010), so the world turns it
+    # on and chooses a slot, as the other Dream scenarios do. "Dream Mode is turned off" overrides it.
+    monkeypatch.setenv("RELATEDB_DREAM", "1")
+    fake_ctx.host_config["auxiliary"]["relatedb_consolidation"] = {"provider": "dream-cloud", "model": "dream-small"}
     state = SimpleNamespace(
         home=tmp_path,
         ctx=fake_ctx,

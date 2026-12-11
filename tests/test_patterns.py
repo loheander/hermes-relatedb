@@ -563,11 +563,15 @@ def test_a_pattern_the_user_forgot_is_not_proposed_again(provider, ctx):
     assert provider.dream_patterns() == []
 
 
+_LATER = "2999-01-01T00:00:00Z"
+
+
 def test_a_pattern_forgotten_by_slot_is_not_proposed_again(provider, ctx):
     ids = _seed(provider, 3)
     _pass(provider, ctx, [_p(ids)])
     slot = provider.store.run("MATCH (f:Fact {kind: 'pattern'}) WHERE f.closedAt IS NULL RETURN f.slot AS slot")[0]["slot"]
-    provider.handle_tool_call("relatedb_forget", {"slot": slot})
+    # the tool refuses the reserved pattern/ prefix (#97), so the store path the tool wraps is driven directly
+    provider.store.retract_slot(slot=slot, valid_to=_LATER, closed_at=_LATER)
     out = _pass(provider, ctx, [_p(ids)])
     assert [r["reason"] for r in out["rejected"]] == [patterns.PREVIOUSLY_CLOSED]
 
@@ -576,7 +580,10 @@ def test_a_pattern_the_user_replaced_with_remember_is_not_proposed_again(provide
     ids = _seed(provider, 3)
     _pass(provider, ctx, [_p(ids)])
     slot = provider.store.run("MATCH (f:Fact {kind: 'pattern'}) WHERE f.closedAt IS NULL RETURN f.slot AS slot")[0]["slot"]
-    provider.handle_tool_call("relatedb_remember", {"text": "Code first", "slot": slot})
+    # the tool refuses the reserved pattern/ prefix (#97), so the store path the tool wraps is driven directly
+    provider.store.record_fact(
+        fact_id="user-1", text="Code first", slot=slot, valid_from=_LATER, recorded_at=_LATER, episode_id="ep-0", origin="remember"
+    )
     assert provider.dream_patterns() == []
     assert provider.store.run("MATCH (f:Fact {kind: 'pattern'}) RETURN f.closedByUser AS u")[0]["u"] is True
     out = _pass(provider, ctx, [_p(ids)])

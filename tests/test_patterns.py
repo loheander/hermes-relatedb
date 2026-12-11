@@ -602,3 +602,90 @@ def test_a_rolled_back_pattern_run_closes_what_it_created_and_leaves_updates_alo
     # the rolled-back run only updated support: ADR-0014 records that rollback closes created patterns only
     assert [p["support"] for p in provider.dream_patterns()] == [5]
     assert first and second
+
+
+# -- strict provenance: pattern scope comes from the source episodes (#98, ADR-0018) --------
+
+
+def _seed_projects(provider, projects):
+    ids = []
+    for i, project in enumerate(projects, start=1):
+        _episode(provider, f"ep-{i}", **({"project": project} if project else {}))
+        _observe(provider, f"o{i}", f"ep-{i}")
+        ids.append(f"o{i}")
+    return ids
+
+
+@pytest.fixture
+def strict(monkeypatch):
+    monkeypatch.setenv("RELATEDB_DREAM_STRICT_PROVENANCE", "1")
+
+
+def test_strict_scope_is_derived_from_the_source_episodes_not_the_model(provider, ctx, strict):
+    provider.initialize("s2", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder)
+    ids = _seed_projects(provider, ["alpha"] * 3)
+    out = _pass(provider, ctx, [_p(ids, scope="beta"), _p(ids, scope=None, topic="other")])
+    assert [r["scope"] for r in out["applied"]] == ["alpha", "alpha"]
+    assert {p["scope"] for p in provider.dream_patterns()} == {"alpha"}
+    slots = {r["slot"] for r in provider.store.run("MATCH (p:Fact) WHERE p.kind = 'pattern' RETURN p.slot AS slot")}
+    assert slots == {"pattern/alpha/answer-order", "pattern/alpha/other"}
+
+
+def test_strict_episodes_without_a_project_give_a_personal_pattern_even_if_the_model_names_one(provider, ctx, strict):
+    provider.initialize("s2", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder)
+    ids = _seed_projects(provider, [None] * 3)
+    out = _pass(provider, ctx, [_p(ids, scope="alpha")])
+    assert out["rejected"] == [] and [p["scope"] for p in provider.dream_patterns()] == [None]
+
+
+@pytest.mark.parametrize("projects", [["alpha", "alpha", "beta"], ["alpha", "alpha", None]])
+def test_strict_cross_project_or_missing_metadata_evidence_is_held_back_not_stored(provider, ctx, strict, projects):
+    provider.initialize("s2", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder)
+    ids = _seed_projects(provider, projects)
+    out = _pass(provider, ctx, [_p(ids, scope="alpha")])
+    assert [r["reason"] for r in out["rejected"]] == [patterns.SCOPE_UNVERIFIED]
+    assert out["applied"] == [] and provider.dream_patterns(include_closed=True) == []
+
+
+def test_strict_scope_resolves_through_summaries_to_the_original_episodes(provider, ctx, strict):
+    provider.initialize("s2", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder)
+    ids = _seed_projects(provider, ["alpha", "alpha", "alpha"])
+    _episode(provider, "sum", summarises=["ep-1", "ep-2", "ep-3"])  # a summary without a project adds no scope
+    _observe(provider, "os", "sum")
+    out = _pass(provider, ctx, [_p([*ids, "os"], scope=None)])
+    assert out["rejected"] == [] and [p["scope"] for p in provider.dream_patterns()] == ["alpha"]
+
+
+def test_without_strict_provenance_the_model_scope_is_trusted_as_in_adr_0014(provider, ctx):
+    ids = _seed_projects(provider, ["alpha", "alpha", "beta"])
+    out = _pass(provider, ctx, [_p(ids, scope="gamma")])
+    assert out["rejected"] == [] and [p["scope"] for p in provider.dream_patterns()] == ["gamma"]
+
+
+def _statement(provider, project, text="Code first"):
+    provider.initialize("s3", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder, **({"project": project} if project else {}))
+    out = json.loads(provider.handle_tool_call("relatedb_remember", {"text": text, "slot": f"prefs/{project or 'none'}"}))
+    return out.get("fact_id") or out.get("id")
+
+
+@pytest.mark.parametrize("statement_project, retired", [("alpha", True), ("beta", False), (None, False)])
+def test_strict_scoped_pattern_is_retired_only_by_a_statement_from_the_same_scope(provider, ctx, strict, statement_project, retired):
+    provider.initialize("s2", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder)
+    ids = _seed_projects(provider, ["alpha"] * 3)
+    _pass(provider, ctx, [_p(ids)])
+    pid = _pattern_id(provider)
+    statement_id = _statement(provider, statement_project)
+    out = _pass(provider, ctx, retire=[{"pattern": pid, "statement": statement_id}])
+    if retired:
+        assert out["rejected"] == [] and provider.dream_patterns() == []
+    else:
+        assert [r["reason"] for r in out["rejected"]] == [patterns.STATEMENT_OUT_OF_SCOPE]
+        assert [p["status"] for p in provider.dream_patterns(include_closed=True)] == ["open"]
+
+
+def test_without_strict_provenance_a_statement_from_another_scope_still_retires(provider, ctx):
+    ids = _seed_projects(provider, ["alpha"] * 3)
+    _pass(provider, ctx, [_p(ids, scope="alpha")])
+    pid = _pattern_id(provider)
+    out = _pass(provider, ctx, retire=[{"pattern": pid, "statement": _statement(provider, "beta")}])
+    assert out["rejected"] == [] and provider.dream_patterns() == []

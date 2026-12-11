@@ -734,6 +734,10 @@ def derive_observations(
     db_path: str | os.PathLike[str] | None = None,
     limit: int | None = None,
     timeout: float | None = None,
+    store: RelateStore | None = None,
+    route_check: bool = False,
+    only_new: bool = False,
+    run_extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Derive typed, source-linked observations from captured episodes (ADR-0011).
 
@@ -750,11 +754,16 @@ def derive_observations(
     answer is not the closed top-level shape the run is recorded as ``failed`` and nothing is
     stored. Raises ``StoreBusyError`` when another run holds the store.
 
-    The call goes through the consolidation slot but does not check the route itself, so a
-    caller that wires this into the idle task or the CLI must apply the route checks of
-    ``run_dream`` first. With ``dream_fallback: refuse`` it applies the strict route checks.
+    The call goes through the consolidation slot. With ``dream_fallback: refuse`` it applies the
+    strict route checks. With ``route_check`` it also applies the ADR-0010 refusal (``pass_route``)
+    before any call and records a ``refused`` run; the scheduled maintenance step sets it (ADR-0017).
+    With ``only_new`` the batch skips episodes an earlier completed observation run processed, so a
+    scheduled pass advances instead of re-reading the oldest batch every time.
+    ``store`` is a store the caller already holds, normally the provider's: the run writes through
+    it, opens no handle of its own and leaves it open (single writer, ADR-0012). ``run_extra`` adds
+    properties to the DreamRun, such as the ``task`` tag.
     """
-    config = _profile_config(home, db_path)
+    config = store.config if store is not None else _profile_config(home, db_path)
     if limit is not None:
         config = replace(config, dream_batch_size=int(limit))
     _register_auxiliary_task(ctx)
@@ -770,8 +779,12 @@ def derive_observations(
             )
         except RouteUnavailable as exc:
             refusal = ("route_unavailable", f"cannot resolve the route of auxiliary task {TASK_KEY!r}: {exc}")
-    dim = embedder.dim if embedder is not None else (_store_dim(config.db_path) or get_embedder(config.embedding_model).dim)
-    store = open_store(config, dim)
+    elif route_check:
+        route, refusal = pass_route(ctx, False)
+    owned = store is None
+    if store is None:
+        dim = embedder.dim if embedder is not None else (_store_dim(config.db_path) or get_embedder(config.embedding_model).dim)
+        store = open_store(config, dim)
     started = _now()
     run_id = f"dr-{uuid.uuid4().hex[:12]}"
     batch_ids: list[str] = []
@@ -783,7 +796,8 @@ def derive_observations(
                 run_id=run_id, started=started, mode=OBSERVATION_RUN_MODE, dry_run=False, outcome=outcome,
                 before=None, after=None, episodes=batch_ids, proposals=kwargs.pop("proposals", every),
                 applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", rejected),
-                failures=kwargs.pop("failures", []), extra={"slot": TASK_KEY, **kwargs.pop("extra", {})},
+                failures=kwargs.pop("failures", []),
+                extra={"slot": TASK_KEY, **(run_extra or {}), **kwargs.pop("extra", {})},
             )
 
         def outcome(name: str, **extra: Any) -> dict[str, Any]:
@@ -793,7 +807,15 @@ def derive_observations(
             reason, message = refusal
             _record_run(store, props_for("refused", failures=[message], extra={"error": message, "reason": reason}))
             return outcome("refused", error=message, reason=reason)
-        batch = _select_batch(store.run, None, config.dream_batch_size)
+        if only_new:  # a scheduled pass moves on past episodes an earlier completed run already read
+            batch = store.run(
+                "MATCH (ep:Episode) WHERE NOT EXISTS { MATCH (:DreamRun {mode: $mode, outcome: 'completed'})"
+                "-[:PROCESSED]->(ep) } RETURN ep.id AS id, ep.at AS at, ep.text AS text "
+                "ORDER BY ep.at, ep.id LIMIT $limit",
+                mode=OBSERVATION_RUN_MODE, limit=int(config.dream_batch_size),
+            )
+        else:
+            batch = _select_batch(store.run, None, config.dream_batch_size)
         batch_ids = [row["id"] for row in batch]
         if not batch:
             _record_run(store, props_for("skipped"))
@@ -858,7 +880,8 @@ def derive_observations(
             "outcome": "completed",
         }
     finally:
-        store.close()
+        if owned:
+            store.close()
 
 
 def _store_observations(

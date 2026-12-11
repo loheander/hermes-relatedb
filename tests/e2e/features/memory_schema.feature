@@ -12,18 +12,28 @@ Feature: Memory graph schema contract
     Fact     {id, text, slot, origin, validFrom, validTo, recordedAt,
               closedAt, embedding}          one statement; validTo and closedAt
                                             are set only once the fact is closed
+    Observation (also a Fact) {kind, speaker, support}
+                                            a typed fact derived by Dream Mode
+                                            from episodes (ADR-0011)
 
   Relationships
-    (:Fact)-[:FROM]->(:Episode)             the episode a fact was recorded in
+    (:Fact)-[:FROM]->(:Episode)             the episode a fact was recorded in (an
+                                            observation: its first source episode)
     (:Fact)-[:ABOUT]->(:Entity)             what a fact is about
     (:Episode)-[:MENTIONS]->(:Entity)       what an episode mentions
     (:Fact)-[:SUPERSEDES]->(:Fact)          a correction and the fact it closed
     (:Fact)-[:DUPLICATE_OF {score, detectedAt}]->(:Fact)
                                             flags a near-duplicate open fact and
                                             points at its canonical fact (ADR-0008)
+    (:Observation)-[:DERIVED_FROM]->(:Episode | :Fact)
+                                            the evidence an observation came from;
+                                            at least one link (ADR-0011)
 
-  Fact.origin says how the fact was captured: turn, pre_compress, memory_write
-  or remember. Recall ranks by it (ADR-0007). Episode.kind is one of message,
+  Fact.origin says how the fact was captured: turn, pre_compress, memory_write,
+  remember or dream (an observation). Recall ranks by it (ADR-0007, ADR-0011).
+  Observation.kind is one of statement, interpretation, question, assumption or
+  decision; speaker is user or assistant; support is the number of distinct
+  source episodes. Episode.kind is one of message,
   tool_call, memory_write, delegation or pre_compress.
 
   Bi-temporal rules: a fact is never deleted or overwritten. A correction or a
@@ -36,21 +46,22 @@ Feature: Memory graph schema contract
 
   Scenario: The graph has exactly the documented labels and properties
     Given a store written through every write path
-    Then the node labels are exactly "Entity, Episode, Fact"
+    Then the node labels are exactly "Entity, Episode, Fact, Observation"
     And the "Entity" nodes have exactly the properties "key"
     And the "Episode" nodes have exactly the properties "at, id, kind, session, text"
-    And the "Fact" nodes have exactly the properties "closedAt, embedding, id, origin, recordedAt, slot, text, validFrom, validTo"
+    And the "Fact" nodes have exactly the properties "closedAt, embedding, id, kind, origin, recordedAt, slot, speaker, support, text, validFrom, validTo"
+    And the "Observation" nodes have exactly the properties "embedding, id, kind, origin, recordedAt, speaker, support, text, validFrom"
 
   Scenario: The graph has exactly the documented relationship types and directions
     Given a store written through every write path
-    Then the relationships are exactly "ABOUT:Fact>Entity, DUPLICATE_OF:Fact>Fact, FROM:Fact>Episode, MENTIONS:Episode>Entity, SUPERSEDES:Fact>Fact"
+    Then the relationships are exactly "ABOUT:Fact>Entity, DERIVED_FROM:Fact+Observation>Episode, DERIVED_FROM:Fact+Observation>Fact, DUPLICATE_OF:Fact>Fact, FROM:Fact>Episode, FROM:Fact+Observation>Episode, MENTIONS:Episode>Entity, SUPERSEDES:Fact>Fact"
     And the "DUPLICATE_OF" relationships have exactly the properties "detectedAt, score"
     And the "SUPERSEDES" relationships have no properties
 
   Scenario: Episode kinds and fact origins are closed sets
     Given an open schema store
     Then the allowed episode kinds are exactly "delegation, memory_write, message, pre_compress, tool_call"
-    And the allowed fact origins are exactly "memory_write, pre_compress, remember, turn"
+    And the allowed fact origins are exactly "dream, memory_write, pre_compress, remember, turn"
     And recording an episode of kind "gossip" is rejected
     And recording a fact with origin "rumour" is rejected
 

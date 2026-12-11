@@ -87,6 +87,12 @@ def store_with_every_write_path(world):
     write_fact(world, "f4", "team/mascot", T0, text="the mascot is a heron")
     write_fact(world, "f5", None, "2026-03-02T10:00:00Z", text="the mascot is a heron")
     assert s.dedupe_facts(0.9, detected_at="2026-03-03T00:00:00Z"), "expected a DUPLICATE_OF link"
+    # a Dream Mode observation derived from an episode and from a fact
+    s.record_observation(
+        observation_id="o1", text="Ada leads the team", kind="statement", speaker="user",
+        sources=["ep-1", "f1"], episodes=["ep-1"], recorded_at=T0,
+        embedding=world.embedder.embed_one("Ada leads the team"),
+    )
     # relatedb_remember
     json.loads(
         world.provider.handle_tool_call("relatedb_remember", {"slot": "team/pet", "text": "a cat", "about": ["cat"]})

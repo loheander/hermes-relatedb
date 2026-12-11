@@ -24,6 +24,7 @@ memory:
     prefetch_top_k: 8
     auto_extract: true
     captured_share: 0.5
+    observation_share: 0.25
     dedupe: true
     dedupe_threshold: 0.92
     mirror_builtin_memory: true
@@ -47,6 +48,7 @@ An invalid value raises an error that names the setting, instead of silently fal
 | [`prefetch_top_k`](#prefetch_top_k) | `8` | `RELATEDB_PREFETCH_TOP_K` | Recall |
 | [`auto_extract`](#auto_extract) | `true` | `RELATEDB_AUTO_EXTRACT` | Recall |
 | [`captured_share`](#captured_share) | `0.5` | `RELATEDB_CAPTURED_SHARE` | Recall |
+| [`observation_share`](#observation_share) | `0.25` | `RELATEDB_OBSERVATION_SHARE` | Recall |
 | [`dedupe`](#dedupe) | `true` | `RELATEDB_DEDUPE` | Recall |
 | [`dedupe_threshold`](#dedupe_threshold) | `0.92` | `RELATEDB_DEDUPE_THRESHOLD` | Recall |
 | [`mirror_builtin_memory`](#mirror_builtin_memory) | `true` | `RELATEDB_MIRROR_BUILTIN_MEMORY` | Memory writes |
@@ -94,6 +96,12 @@ Extract facts from conversation turns in the background. Set to `false` to recor
 The largest share of the recalled facts that *captured* facts may fill. A number from 0 to 1.
 
 Each fact has an `origin`. Captured facts come from `turn` and `pre_compress`; deliberate facts come from `remember` and `memory_write`. Deliberate facts are always eligible; captured facts fill at most `captured_share` of `prefetch_top_k`. `0` excludes captured facts from recall, `1` removes the cap.
+
+### `observation_share`
+
+The largest share of the recalled facts that Dream Mode *observations* may fill. A number from 0 to 1.
+
+An observation is a typed fact derived from captured episodes (`origin` `dream`, ADR-0011). It is recalled after the other facts, within the room they leave, and fills at most `observation_share` of `prefetch_top_k` (at least one when the share is above 0). `0` excludes observations from recall. Recall prints each one with `kind=`, `speaker=` and `support=`, and lists the user's own observations ahead of the assistant's. Without observations in the store (Dream Mode off, or nothing derived yet) recall is unchanged.
 
 ### `dedupe`
 

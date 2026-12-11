@@ -75,6 +75,14 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             group="Recall",
         ),
         ProviderField(
+            key="observation_share",
+            label="Observation share of recall",
+            kind=KIND_NUMBER,
+            default="0.25",
+            description="Largest share of the facts per turn that Dream Mode observations may fill (0 to 1).",
+            group="Recall",
+        ),
+        ProviderField(
             key="dedupe",
             label="Collapse near-duplicates",
             kind=KIND_BOOL,

@@ -28,7 +28,13 @@ VECTOR_INDEX_TEMPLATE = (
 #: captured facts are capped at a share of ``k``.
 DELIBERATE_ORIGINS: frozenset[str] = frozenset({"memory_write", "remember"})
 CAPTURED_ORIGINS: frozenset[str] = frozenset({"turn", "pre_compress"})
-FACT_ORIGINS: frozenset[str] = DELIBERATE_ORIGINS | CAPTURED_ORIGINS
+#: Observations derived by Dream Mode are neither deliberate nor captured (ADR-0011).
+OBSERVATION_ORIGINS: frozenset[str] = frozenset({"dream"})
+FACT_ORIGINS: frozenset[str] = DELIBERATE_ORIGINS | CAPTURED_ORIGINS | OBSERVATION_ORIGINS
+
+#: Closed sets of an observation's ``kind`` and ``speaker`` (ADR-0011).
+OBSERVATION_KINDS: tuple[str, ...] = ("statement", "interpretation", "question", "assumption", "decision")
+OBSERVATION_SPEAKERS: tuple[str, ...] = ("user", "assistant")
 
 #: ``Episode.kind`` -> ``Fact.origin``. Used to default and to backfill origins.
 ORIGIN_BY_EPISODE_KIND: dict[str, str] = {

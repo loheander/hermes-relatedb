@@ -20,6 +20,9 @@ from .embedder import format_vector
 from .schema import (
     CAPTURED_ORIGINS,
     FACT_ORIGINS,
+    OBSERVATION_KINDS,
+    OBSERVATION_ORIGINS,
+    OBSERVATION_SPEAKERS,
     ensure_schema,
     origin_for_episode_kind,
     validate_embedding_dim,
@@ -27,6 +30,8 @@ from .schema import (
 
 #: Default share of ``k`` that captured facts may fill in recall (ADR-0007).
 DEFAULT_CAPTURED_SHARE = 0.5
+#: Default share of ``k`` that derived observations may fill in recall (ADR-0011).
+DEFAULT_OBSERVATION_SHARE = 0.25
 RECALL_POOL_FACTOR = 10
 RECALL_POOL_MIN = 64
 
@@ -447,6 +452,96 @@ class RelateStore:
 
         return _op
 
+    def observation_write_op(
+        self,
+        *,
+        observation_id: str,
+        text: str,
+        kind: str,
+        speaker: str,
+        sources: Sequence[str],
+        episodes: Sequence[str],
+        recorded_at: str,
+        vec: str | None,
+    ) -> Callable[[Any], None]:
+        """Return the worker-thread function that writes one ``:Fact:Observation`` (ADR-0011).
+
+        ``sources`` are the ids it was derived from (episodes or open facts) and become
+        ``DERIVED_FROM`` links. ``episodes`` are the distinct episodes behind them, in
+        citation order; ``support`` is their count and the first one is the observation's
+        ``FROM`` episode, which recall needs. The write is a merge on ``observation_id``.
+        """
+        if kind not in OBSERVATION_KINDS:
+            raise ValueError(f"Unsupported observation kind {kind!r}; expected one of {list(OBSERVATION_KINDS)}")
+        if speaker not in OBSERVATION_SPEAKERS:
+            raise ValueError(
+                f"Unsupported observation speaker {speaker!r}; expected one of {list(OBSERVATION_SPEAKERS)}"
+            )
+        if kind == "decision" and speaker != "user":
+            raise ValueError("A decision must have speaker 'user'")
+        if not sources or not episodes:
+            raise ValueError("An observation needs at least one source")
+        origin = sorted(OBSERVATION_ORIGINS)[0]
+        write_fact = self.fact_write_op(
+            fact_id=observation_id,
+            text=text,
+            slot=None,
+            valid_from=recorded_at,
+            recorded_at=recorded_at,
+            episode_id=episodes[0],
+            about_keys=(),
+            vec=vec,
+            supersedes_slot=None,
+            origin=origin,
+        )
+        source_ids = list(dict.fromkeys(sources))
+        support = len(set(episodes))
+
+        def _op(conn: Any) -> None:
+            write_fact(conn)
+            conn.execute(
+                "MATCH (f:Fact {id: $id}) WHERE f.kind IS NULL "
+                "SET f:Observation, f.kind = $kind, f.speaker = $speaker, f.support = $support",
+                {"id": observation_id, "kind": kind, "speaker": speaker, "support": support},
+            )
+            for source in source_ids:
+                conn.execute(
+                    "MATCH (o:Observation {id: $id}), (s) WHERE s.id = $source AND (s:Episode OR s:Fact) "
+                    "MERGE (o)-[:DERIVED_FROM]->(s)",
+                    {"id": observation_id, "source": source},
+                )
+
+        return _op
+
+    def record_observation(
+        self,
+        *,
+        observation_id: str,
+        text: str,
+        kind: str,
+        speaker: str,
+        sources: Sequence[str],
+        episodes: Sequence[str],
+        recorded_at: str,
+        embedding: Sequence[float] | None = None,
+    ) -> None:
+        """Idempotently upsert one observation and its ``DERIVED_FROM`` links (ADR-0011)."""
+        vec = (
+            format_vector(embedding, expected_dim=self._embedding_dim) if embedding is not None else None
+        )
+        self.submit(
+            self.observation_write_op(
+                observation_id=observation_id,
+                text=text,
+                kind=kind,
+                speaker=speaker,
+                sources=sources,
+                episodes=episodes,
+                recorded_at=recorded_at,
+                vec=vec,
+            )
+        )
+
     def retract_slot(self, *, slot: str, valid_to: str, closed_at: str) -> int:
         """Close the active fact in ``slot`` without deleting it; return count closed."""
 
@@ -521,6 +616,7 @@ class RelateStore:
         k: int = 8,
         captured_share: float = DEFAULT_CAPTURED_SHARE,
         dedupe: bool = False,
+        observation_share: float = DEFAULT_OBSERVATION_SHARE,
     ) -> list[dict[str, Any]]:
         """Run pre-filtered vector recall over open facts (``closedAt IS NULL``).
 
@@ -528,6 +624,12 @@ class RelateStore:
         Captured facts (``turn``, ``pre_compress``) fill at most
         ``max(1, floor(k * captured_share))`` of the ``k`` results, or none when
         ``captured_share`` is 0 (ADR-0007). Each hit carries its ``origin``.
+
+        Derived observations (origin ``dream``, ADR-0011) come after the other facts and
+        fill at most ``max(1, floor(k * observation_share))`` of the ``k`` results, or
+        none when ``observation_share`` is 0, within the room the other facts leave.
+        User-speaker observations sort ahead of assistant-speaker ones at any score.
+        Each observation hit carries ``kind``, ``speaker`` and ``support``.
 
         With ``dedupe`` each duplicate cluster yields one hit, the canonical fact,
         carrying ``seen``: the number of distinct episodes that support it (ADR-0008).
@@ -540,15 +642,22 @@ class RelateStore:
             or not 0 <= captured_share <= 1
         ):
             raise ValueError(f"captured_share must be between 0 and 1, got {captured_share!r}")
+        if (
+            isinstance(observation_share, bool)
+            or not isinstance(observation_share, (int, float))
+            or not 0 <= observation_share <= 1
+        ):
+            raise ValueError(f"observation_share must be between 0 and 1, got {observation_share!r}")
         vec = format_vector(query_vector, expected_dim=self._embedding_dim)
         # Over-fetch so deliberate facts are not crowded out of the candidate pool.
-        pool = k if captured_share >= 1 else max(k * RECALL_POOL_FACTOR, RECALL_POOL_MIN)
+        pool = k if captured_share >= 1 and observation_share <= 0 else max(k * RECALL_POOL_FACTOR, RECALL_POOL_MIN)
         rows = self.run(
             "MATCH (f:Fact) "
             "SEARCH f IN (VECTOR INDEX fact_embedding FOR vector($q, $dim, FLOAT32) "
             "WHERE f.closedAt IS NULL LIMIT $pool) SCORE AS score "
             "MATCH (f)-[:FROM]->(ep:Episode) "
             "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
+            "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
             "round(score, 4) AS score, "
             "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
             "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
@@ -562,34 +671,49 @@ class RelateStore:
         if dedupe:
             rows = self._collapse_duplicates(rows)
         captured_cap = 0 if captured_share <= 0 else max(1, int(k * captured_share))
+        observation_cap = 0 if observation_share <= 0 else max(1, int(k * observation_share))
         hits: list[dict[str, Any]] = []
+        observations: list[dict[str, Any]] = []
         captured = 0
         for row in rows:
             origin = row["origin"] or origin_for_episode_kind(row["ep_kind"])
+            if origin in OBSERVATION_ORIGINS:
+                observations.append(self._hit(row, origin, dedupe))
+                continue
+            if len(hits) >= k:
+                continue
             if origin in CAPTURED_ORIGINS:
                 if captured >= captured_cap:
                     continue
                 captured += 1
-            hits.append(
-                {
-                    "id": row["id"],
-                    "text": row["text"],
-                    "slot": row["slot"],
-                    "origin": origin,
-                    "score": row["score"],
-                    "about": row["about"],
-                    "learnedFrom": {
-                        "id": row["ep_id"],
-                        "kind": row["ep_kind"],
-                        "text": row["ep_text"],
-                    },
-                    "replaced": row["replaced"],
-                    **({"seen": row["seen"]} if dedupe else {}),
-                }
-            )
-            if len(hits) >= k:
-                break
+            hits.append(self._hit(row, origin, dedupe))
+        if observations and len(hits) < k:
+            # The user's own words outrank an assistant's reading of them at any score.
+            observations.sort(key=lambda h: (h["speaker"] != "user", -h["score"], h["id"]))
+            hits.extend(observations[: min(observation_cap, k - len(hits))])
         return hits
+
+    @staticmethod
+    def _hit(row: dict[str, Any], origin: str, dedupe: bool) -> dict[str, Any]:
+        hit: dict[str, Any] = {
+            "id": row["id"],
+            "text": row["text"],
+            "slot": row["slot"],
+            "origin": origin,
+            "score": row["score"],
+            "about": row["about"],
+            "learnedFrom": {
+                "id": row["ep_id"],
+                "kind": row["ep_kind"],
+                "text": row["ep_text"],
+            },
+            "replaced": row["replaced"],
+        }
+        if dedupe:
+            hit["seen"] = row["seen"]
+        if origin in OBSERVATION_ORIGINS:
+            hit.update(kind=row.get("kind"), speaker=row.get("speaker"), support=row.get("support"))
+        return hit
 
     def _collapse_duplicates(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Replace duplicates by their canonical fact and add ``seen`` to every row.
@@ -609,6 +733,7 @@ class RelateStore:
                 "MATCH (f:Fact) WHERE f.id IN $ids AND f.closedAt IS NULL "
                 "MATCH (f)-[:FROM]->(ep:Episode) "
                 "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
+                "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
                 "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
                 "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
                 "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced",

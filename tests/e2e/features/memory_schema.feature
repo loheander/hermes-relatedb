@@ -8,7 +8,12 @@ Feature: Memory graph schema contract
 
   Nodes
     Entity   {key}                          a thing facts and episodes talk about
-    Episode  {id, session, kind, at, text}  one recorded event, the provenance
+    Episode  {id, session, kind, at, text, project}
+                                            one recorded event, the provenance;
+                                            project is the session's configured
+                                            project and is absent for an unscoped
+                                            session or an episode captured before
+                                            the property existed (ADR-0013)
     Fact     {id, text, slot, origin, validFrom, validTo, recordedAt,
               closedAt, embedding, revision, runId}
                                             one statement; validTo and closedAt
@@ -77,7 +82,7 @@ Feature: Memory graph schema contract
     Given a store written through every write path
     Then the node labels are exactly "Entity, Episode, Fact, Observation, Store"
     And the "Entity" nodes have exactly the properties "key"
-    And the "Episode" nodes have exactly the properties "at, id, kind, session, text"
+    And the "Episode" nodes have exactly the properties "at, id, kind, project, session, text"
     And the "Fact" nodes have exactly the properties "closedAt, embedding, id, kind, origin, recordedAt, retiredBy, revision, runId, slot, speaker, support, text, validFrom, validTo"
     And the "Observation" nodes have exactly the properties "embedding, id, kind, origin, recordedAt, revision, speaker, support, text, validFrom"
     And the "Store" nodes have exactly the properties "id, revision"

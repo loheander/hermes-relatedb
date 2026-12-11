@@ -363,6 +363,65 @@ def test_concurrent_appends_from_threads_lose_nothing(tmp_path):
     assert sorted(scoped.user_md_entries(tmp_path)) == sorted(texts)
 
 
+def _capture_every_kind(p):
+    p.sync_turn("what is my editor?", "dunno")
+    p.flush_sync()
+    p.on_memory_write("add", "user", "editor is helix")
+    p.handle_tool_call("relatedb_remember", {"text": "editor is helix", "slot": "pref/editor"})
+    p.handle_tool_call("relatedb_correct", {"slot": "pref/editor", "text": "editor is vim"})
+    p.on_pre_compress([{"role": "user", "content": "compress me"}])
+    p.on_delegation("task", "result", child_session_id="child")
+
+
+def _episode_projects(p):
+    rows = p.store.run("MATCH (ep:Episode) RETURN ep.kind AS kind, ep.project AS project")
+    assert {r["kind"] for r in rows} == {"message", "memory_write", "tool_call", "pre_compress", "delegation"}
+    return [r["project"] for r in rows]
+
+
+def test_every_captured_episode_records_the_session_project(tmp_path):
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), project="project-a")
+    try:
+        _capture_every_kind(p)
+        assert set(_episode_projects(p)) == {"project-a"}
+    finally:
+        p.shutdown()
+
+
+def test_project_comes_from_env_and_never_from_agent_workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("RELATEDB_PROJECT", "from-env")
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), agent_workspace="/work/x")
+    try:
+        _capture_every_kind(p)
+        assert set(_episode_projects(p)) == {"from-env"}
+    finally:
+        p.shutdown()
+    monkeypatch.delenv("RELATEDB_PROJECT")
+    q = RelateDBMemoryProvider()
+    q.initialize("s", hermes_home=str(tmp_path / "other"), embedder=FakeEmbedder(dim=DIM), agent_workspace="/work/x")
+    try:
+        _capture_every_kind(q)
+        assert set(_episode_projects(q)) == {None}
+    finally:
+        q.shutdown()
+
+
+def test_unscoped_episode_has_no_project_property_and_legacy_episode_reads_none(tmp_path):
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM))
+    try:
+        p.store.record_episode(episode_id="ep-legacy", session="s", kind="message", at=T0, text="old")
+        p.store.record_episode(episode_id="ep-new", session="s", kind="message", at=T0, text="new", project="a")
+        keys = {r["k"] for r in p.store.run("MATCH (ep:Episode {id: 'ep-legacy'}) UNWIND keys(ep) AS k RETURN k")}
+        assert keys == {"id", "session", "kind", "at", "text"}
+        rows = {r["id"]: r["project"] for r in p.store.run("MATCH (ep:Episode) RETURN ep.id AS id, ep.project AS project")}
+        assert rows == {"ep-legacy": None, "ep-new": "a"}
+    finally:
+        p.shutdown()
+
+
 _OPEN_DB = "MATCH (f:Fact) WHERE f.slot = 'dream/a/db' AND f.closedAt IS NULL RETURN f.text AS t"
 _ALL_DB = "MATCH (f:Fact) WHERE f.slot = 'dream/a/db' RETURN count(f) AS c"
 

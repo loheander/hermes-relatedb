@@ -478,6 +478,7 @@ def _publish(
     """
     newest = batch[-1]
     at = newest["at"]
+    batch_ids = [row["id"] for row in batch]
     prepared = [
         {
             **d,
@@ -519,10 +520,24 @@ def _publish(
         for d, equal in plans:
             public = {"scope": d["scope"], "kind": "decision", "topic": d["topic"], "text": d["text"]}
             key = (d["slot"], normalise_text(d["text"]))
-            if equal is None and _dream._rows(conn, "MATCH (f:Fact {id: $id}) RETURN f.id AS id", id=d["id"]):
-                # A replay of a decision an earlier read of this batch already wrote, possibly since
-                # superseded by a later decision of the same batch: writing it again would close that one.
-                equal = d["id"]
+            if equal is None:
+                # A replay of a decision an earlier read of this batch already wrote, possibly since superseded
+                # by a later decision or rolled back: writing it again would close the later one or reopen it.
+                # The id carries the newest episode, so a batch that grew since then has new ids; match on
+                # slot, text and a source episode that is still in the batch instead.
+                equal = next(
+                    (
+                        r["id"]
+                        for r in _dream._rows(
+                            conn,
+                            "MATCH (f:Fact)-[:FROM]->(ep:Episode) WHERE f.slot = $slot AND f.origin = 'dream' "
+                            "AND ep.id IN $eps RETURN f.id AS id, f.text AS text",
+                            slot=d["slot"], eps=batch_ids,
+                        )
+                        if normalise_text(r["text"]) == key[1]
+                    ),
+                    None,
+                )
             if equal is not None or key in written:
                 applied.append({**public, "fact_id": equal or d["id"], "result": "unchanged"})
                 continue

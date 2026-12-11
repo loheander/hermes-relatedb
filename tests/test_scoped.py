@@ -361,3 +361,58 @@ def test_concurrent_appends_from_threads_lose_nothing(tmp_path):
     [t.join() for t in threads]
     assert not errors
     assert sorted(scoped.user_md_entries(tmp_path)) == sorted(texts)
+
+
+_OPEN_DB = "MATCH (f:Fact) WHERE f.slot = 'dream/a/db' AND f.closedAt IS NULL RETURN f.text AS t"
+_ALL_DB = "MATCH (f:Fact) WHERE f.slot = 'dream/a/db' RETURN count(f) AS c"
+
+
+def _held_back_first_read(provider, ctx):
+    _episode(provider, 1, at="2026-03-05T08:00:00Z")
+    ctx.llm.script({"observations": [
+        {"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"},
+        {"scope": "a", "kind": "decision", "topic": "db", "text": "Use MySQL"},
+        {"scope": "a", "kind": "decision", "topic": "cache", "text": "Use Redis"},
+    ]})
+    real = ctx.llm.complete_structured
+
+    def concurrent_write(**kwargs):
+        _decide(provider, "a", "cache", "Use Memcached", at="2026-03-04T08:00:00Z", fid="f-concurrent")
+        return real(**kwargs)
+
+    ctx.llm.complete_structured = concurrent_write
+    first = scoped.run_scoped_pass(ctx, provider)
+    ctx.llm.complete_structured = real
+    assert "stale_revision" in [r["reason"] for r in first["rejected"]]
+    assert provider.store.run(_OPEN_DB) == [{"t": "Use MySQL"}]
+    return first
+
+
+@pytest.mark.parametrize("order", [("Use PG", "Use MySQL"), ("Use MySQL", "Use PG")])
+def test_rereading_a_held_back_batch_that_grew_keeps_the_later_decision_open(provider, ctx, order):
+    _held_back_first_read(provider, ctx)
+    _episode(provider, 2, at="2026-03-06T08:00:00Z")
+    for _ in range(3):
+        ctx.llm.script({"observations": [
+            {"scope": "a", "kind": "decision", "topic": "db", "text": t} for t in order
+        ]})
+        scoped.run_scoped_pass(ctx, provider)
+        assert provider.store.run(_OPEN_DB) == [{"t": "Use MySQL"}]
+        assert provider.store.run(_ALL_DB) == [{"c": 2}]
+
+
+def test_rereading_a_grown_batch_after_a_rollback_leaves_the_rolled_back_fact_closed(provider, ctx):
+    from relatedb_memory import dream
+
+    first = _held_back_first_read(provider, ctx)
+    dream.rollback_run(provider.store, first["run_id"])
+    assert provider.store.run(_OPEN_DB) == []
+    _episode(provider, 2, at="2026-03-06T08:00:00Z")
+    for _ in range(2):
+        ctx.llm.script({"observations": [
+            {"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"},
+            {"scope": "a", "kind": "decision", "topic": "db", "text": "Use MySQL"},
+        ]})
+        scoped.run_scoped_pass(ctx, provider)
+        assert provider.store.run(_OPEN_DB) == []
+        assert provider.store.run(_ALL_DB) == [{"c": 2}]

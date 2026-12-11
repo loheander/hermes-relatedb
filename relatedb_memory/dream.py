@@ -579,7 +579,9 @@ def rollback_run(store: RelateStore, run_id: str, *, now: str | None = None) -> 
     ``CONFLICTS_WITH`` edges the run created are removed. Nothing the run superseded is reopened and
     nothing is deleted; a fact a newer correction already closed stays as it is, and so does the
     correction. The ``DreamRun`` keeps its record and gets ``rolledBackAt``. Raises ``ValueError``
-    for an unknown run, one that did not complete, or one already rolled back.
+    for an unknown run, one that did not complete, or one already rolled back. A typed observation
+    run is covered: its observations carry the run's id and are closed like any derived fact, so a
+    later pattern run no longer sees them (ADR-0017).
     """
     stamp = now or _now()
     result: dict[str, Any] = {}
@@ -592,14 +594,20 @@ def rollback_run(store: RelateStore, run_id: str, *, now: str | None = None) -> 
             raise ValueError(f"Dream run {run_id!r} was already rolled back at {runs[0]['rolled']}")
         if runs[0]["outcome"] != "completed" or runs[0]["dry"]:
             raise ValueError(f"Dream run {run_id!r} did not apply anything, so there is nothing to roll back")
-        if _rows(conn, "MATCH (r:DreamRun {id: $id}) RETURN r.mode AS mode", id=run_id)[0]["mode"] == OBSERVATION_RUN_MODE:
-            raise ValueError(f"Dream run {run_id!r} derived observations, which a rollback does not cover")
         revision = bump_revision(conn)
         closed = _rows(
             conn,
             "MATCH (f:Fact) WHERE f.runId = $id AND f.closedAt IS NULL "
             "SET f.validTo = $now, f.closedAt = $now, f.revision = $rev RETURN f.id AS id",
             id=run_id, now=stamp, rev=revision,
+        )
+        # Observations stored before they carried a runId are linked to their run by PROPOSED_BY.
+        closed += _rows(
+            conn,
+            "MATCH (f:Observation)-[:PROPOSED_BY]->(r:DreamRun {id: $id, mode: $mode}) "
+            "WHERE f.runId IS NULL AND f.closedAt IS NULL "
+            "SET f.validTo = $now, f.closedAt = $now, f.revision = $rev RETURN f.id AS id",
+            id=run_id, mode=OBSERVATION_RUN_MODE, now=stamp, rev=revision,
         )
         edges = "MATCH (a:Fact)-[c:CONFLICTS_WITH]->(b:Fact) WHERE a.runId = $id OR b.runId = $id "
         removed = _rows(conn, edges + "RETURN count(c) AS n", id=run_id)
@@ -940,7 +948,7 @@ def _store_observations(
         for o in prepared:
             store.observation_write_op(
                 observation_id=o["id"], text=o["text"], kind=o["kind"], speaker=o["speaker"],
-                sources=o["sources"], episodes=o["episodes"], recorded_at=now, vec=o["vec"],
+                sources=o["sources"], episodes=o["episodes"], recorded_at=now, vec=o["vec"], run_id=props["id"],
             )(conn)
         run_op(conn)
         for o in prepared:

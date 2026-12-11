@@ -287,6 +287,18 @@ def test_the_default_step_derives_observations_through_the_provider_store(provid
     assert run["task"] == TASK and run["mode"] == dream.OBSERVATION_RUN_MODE
 
 
+def test_rollback_reverts_the_observations_a_maintenance_run_derived(provider, ctx):
+    _seed(provider)
+    ctx.llm.script(OBS)
+    step = maintenance.run_maintenance_pass(ctx, provider, observations=None)["steps"][0]
+    (row,) = provider.store.run("MATCH (o:Observation) RETURN o.runId AS run")
+    assert row["run"] == step["run_id"], "an observation carries the run that derived it"
+    out = dream.rollback_run(provider.store, step["run_id"])
+    assert len(out["closed"]) == 1
+    assert provider.store.run("MATCH (o:Observation) WHERE o.closedAt IS NULL RETURN o.id AS id") == []
+    assert provider.store.run("MATCH (r:DreamRun {id: $id}) RETURN r.rolledBackAt AS at", id=step["run_id"])[0]["at"]
+
+
 def test_the_step_refuses_on_an_unset_slot_before_any_call_and_marks_observations_stale(provider):
     ctx = _new_ctx()
     ctx.host_config["auxiliary"].pop("relatedb_consolidation")

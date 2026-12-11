@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `dream --rollback` now reverts typed observation runs (#113, ADR-0017): observations carry the `runId` of the DreamRun that derived them (`observation_write_op` and `record_observation` take `run_id`), and rollback closes them like any derived fact, so later pattern runs no longer read them. Observations stored before this change have no `runId`; rollback finds them through their `PROPOSED_BY` link to the observation run. A pattern already derived from a rolled-back observation stays open (rollback does not cascade, as in ADR-0014).
+
 ### Added
 
 - Review of held-back decisions in `provider.dream_proposals()` (#93, ADR-0018): each held-back decision is now listed in the same list as the `USER.md` proposals, pending first, as `{"id", "type": "decision", "target": None, "text", "decision", "status", "reason": "scope_unverified", "scope", "cause", "source_episode", "source_project"}`. `decision` is the model's proposed text; `text` is a label that never repeats it, so nothing reading `text` as `USER.md` content picks it up. Approve, reassign or reject it with `approve_held_back`, `reassign_held_back` and `reject_held_back` (not `approve_dream_proposal`, which still only writes `USER.md`). The `@pending_68` scenarios already run (#92).

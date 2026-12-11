@@ -147,7 +147,7 @@ Embeddings come from a small [`fastembed`](https://github.com/qdrant/fastembed) 
 
 ### Requirements
 
-- Hermes Agent 0.23.1 or newer, running on Python 3.12 or newer
+- Hermes Agent 0.23.1 or newer, running on Python 3.12 or newer. Dream Mode's idle tasks (`relatedb-dream`, `relatedb-dream-maintenance`, the scoped and pattern passes) are verified on Hermes v1.0.0 (2026.9.24); on older versions the memory provider works but they are untested.
 - `jq` (optional, for readable diffs of JSON stores)
 
 ### 1. Install from GitHub

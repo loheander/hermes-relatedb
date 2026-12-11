@@ -85,7 +85,7 @@ def pattern_sees_it(world):
     world.ctx.llm.script({"patterns": [], "retire": []})
     world.ctx.fire_idle_task("relatedb-dream-patterns")
     shown = world.ctx.llm.calls[-1].input
-    assert [i["text"] for i in shown if i["type"] == "observation"] == [OBSERVED]
+    assert [i["text"] for i in map(__import__("json").loads, (b["text"] for b in shown)) if i["type"] == "observation"] == [OBSERVED]
 
 
 @then("no model call is made and no observation is stored")

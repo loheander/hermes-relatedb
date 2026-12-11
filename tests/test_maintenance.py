@@ -356,7 +356,7 @@ def test_the_scheduled_step_moves_past_episodes_it_already_read(tmp_path, monkey
         for cited, text in (("ep-1", "Switched to neovim"), ("ep-2", "Likes tea")):
             ctx.llm.script({"observations": [{"kind": "statement", "speaker": "user", "text": text, "derived_from": [cited]}]})
             assert maintenance.run_maintenance_pass(ctx, p)["steps"][0]["created"] == 1
-        assert [c.input[0]["id"] for c in ctx.llm.calls if c.input][:2] == ["ep-1", "ep-2"]
+        assert [__import__("json").loads(c.input[0]["text"])["id"] for c in ctx.llm.calls if c.input][:2] == ["ep-1", "ep-2"]
         assert maintenance.run_maintenance_pass(ctx, p)["steps"][0]["status"] == "skipped"
         assert len(ctx.llm.calls) == 2
     finally:

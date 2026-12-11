@@ -429,14 +429,12 @@ def calls_carry_timeout(world, timeout):
 
 @then(parsers.parse('the model received the text of "{first}" and "{second}" as quoted data'))
 def model_received_batch(world, first, second):
-    texts = {
-        item["text"]
-        for call in world.ctx.llm.calls
-        for item in call.input
-        if isinstance(item, dict) and "text" in item
-    }
-    assert {world.episode_texts[first], world.episode_texts[second]} <= texts
-    assert all(isinstance(item, dict) and {"id", "text"} <= set(item) for call in world.ctx.llm.calls for item in call.input)
+    # Hermes accepts only text blocks (#121): each block holds one item as JSON.
+    blocks = [item for call in world.ctx.llm.calls for item in call.input]
+    assert all(isinstance(b, dict) and b["type"] == "text" for b in blocks)
+    items = [json.loads(b["text"]) for b in blocks]
+    assert all({"id", "text"} <= set(item) for item in items)
+    assert {world.episode_texts[first], world.episode_texts[second]} <= {item["text"] for item in items}
 
 
 @then(parsers.parse('the model did not receive the text of "{episode_id}"'))

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `dream --rollback` now reverts typed observation runs (#113, ADR-0017): observations carry the `runId` of the DreamRun that derived them (`observation_write_op` and `record_observation` take `run_id`), and rollback closes them like any derived fact, so later pattern runs no longer read them. Observations stored before this change have no `runId`; rollback finds them through their `PROPOSED_BY` link to the observation run. A pattern already derived from a rolled-back observation stays open (rollback does not cascade, as in ADR-0014).
+
 ### Added
 
 - Strict provenance for Dream Mode project decisions (#92, ADR-0018, accepted): the new opt-in `dream_strict_provenance` (`RELATEDB_DREAM_STRICT_PROVENANCE`, default off, offered in plugin setup and the dashboard; off keeps ADR-0013 exactly). With it on, the scoped pass stores a decision only when the project the model names equals the project recorded on the episodes it read; a decision whose episodes have no project, or another one, is held back (reason `scope_unverified`): never stored as a fact, recalled, counted in `dream_context()` or proposed for `USER.md`, and listed in the run's `heldBack`. Review through `provider.dream_held_back()`, `approve_held_back`, `reassign_held_back` (any valid scope), `reject_held_back` and `approve_held_back_episode`; confirming an item resolves older pending items of the same slot as `superseded`, and every action is a `DreamRun` of mode `review`. The `@pending_68` scenarios now run. The review UI is #93.

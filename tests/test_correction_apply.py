@@ -256,8 +256,18 @@ def test_cli_rollback_without_a_provider_opens_the_store_itself(tmp_path, monkey
     assert cli.main(["dream", "--rollback", "dr-nope"], embedder=embedder) == 1
 
 
-def test_rollback_refuses_an_observation_run(store):
+def test_rollback_closes_the_observations_an_observation_run_derived(store):
     _completed_run(store, mode=dream.OBSERVATION_RUN_MODE)
-    with pytest.raises(ValueError, match="observations"):
-        dream.rollback_run(store, "dr-1")
+    _fact(store, "o1", "s/o", origin="dream", run_id="dr-1")
+    _fact(store, "keep", "s/k")
+    out = dream.rollback_run(store, "dr-1", now="2026-04-01T00:00:00Z")
+    assert out["closed"] == ["o1"]
+    states = {r["id"]: r["closed"] for r in store.run("MATCH (f:Fact) RETURN f.id AS id, f.closedAt AS closed")}
+    assert states["o1"] == "2026-04-01T00:00:00Z" and states["keep"] is None
 
+
+def test_rollback_closes_observations_stored_before_they_carried_a_run_id(store):
+    _completed_run(store, mode=dream.OBSERVATION_RUN_MODE)
+    _fact(store, "o1", "s/o", origin="dream")
+    store.run("MATCH (f:Fact {id: 'o1'}), (r:DreamRun {id: 'dr-1'}) SET f:Observation MERGE (f)-[:PROPOSED_BY]->(r)")
+    assert dream.rollback_run(store, "dr-1")["closed"] == ["o1"]

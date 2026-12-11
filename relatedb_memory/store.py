@@ -612,8 +612,12 @@ class RelateStore:
         episodes: Sequence[str],
         recorded_at: str,
         vec: str | None,
+        run_id: str | None = None,
     ) -> Callable[[Any], None]:
         """Return the worker-thread function that writes one ``:Fact:Observation`` (ADR-0011).
+
+        ``run_id`` stamps the observation with the DreamRun that derived it, so ``dream --rollback``
+        can close it (ADR-0017).
 
         ``sources`` are the ids it was derived from (episodes or open facts) and become
         ``DERIVED_FROM`` links. ``episodes`` are the distinct episodes behind them, in
@@ -642,6 +646,7 @@ class RelateStore:
             vec=vec,
             supersedes_slot=None,
             origin=origin,
+            run_id=run_id,
         )
         source_ids = list(dict.fromkeys(sources))
         support = len(set(episodes))
@@ -673,6 +678,7 @@ class RelateStore:
         episodes: Sequence[str],
         recorded_at: str,
         embedding: Sequence[float] | None = None,
+        run_id: str | None = None,
     ) -> None:
         """Idempotently upsert one observation and its ``DERIVED_FROM`` links (ADR-0011)."""
         vec = (
@@ -688,6 +694,7 @@ class RelateStore:
                 episodes=episodes,
                 recorded_at=recorded_at,
                 vec=vec,
+                run_id=run_id,
             )
         )
 

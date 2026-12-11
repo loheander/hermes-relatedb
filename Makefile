@@ -2,7 +2,7 @@
 
 PLUGIN_NAME := relatedb-memory
 # The plugin's runtime dependencies, as in pyproject.toml. Hermes runs the plugin in its own venv.
-PLUGIN_DEPS := 'pyyaml>=6.0.1,<7' 'relate-db>=1.0.1,<2' 'fastembed>=0.4.0,<1'
+PLUGIN_DEPS := 'pyyaml>=6.0.1,<7' 'relate-db>=1.6.0,<2' 'fastembed>=0.4.0,<1'
 # Python of the Hermes venv; override with HERMES_PYTHON=/path/to/python.
 HERMES_PYTHON ?= $(or $(HERMES_HOME),$(HOME)/.hermes)/hermes-agent/venv/bin/python
 

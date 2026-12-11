@@ -1,7 +1,7 @@
 # ADR-0013: Scoped decisions and fresh-session context for Dream Mode
 
-- Status: Proposed
-- Date: 2026-11-22
+- Status: Accepted
+- Date: 2026-12-11
 - Amends: ADR-0001
 - Related: #33 (Dream Mode), #42 (USER.md and MEMORY.md mirroring), #59
 

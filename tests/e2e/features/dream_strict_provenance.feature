@@ -1,4 +1,3 @@
-@pending_68
 Feature: Strict provenance for Dream Mode project decisions (opt-in, #68)
   With dream_strict_provenance on, a project decision is stored only when the
   project the model names matches the project of its source episode. Anything

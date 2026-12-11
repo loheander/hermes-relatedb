@@ -575,7 +575,7 @@ def _publish(
                 if any(f["kind"] != PATTERN_KIND for f in occupants):
                     reason = SLOT_NOT_PATTERN
                 elif same_text is None and query(
-                    "MATCH (f:Fact {id: $id}) WHERE f.retiredBy IS NOT NULL RETURN f.id AS id",
+                    "MATCH (f:Fact {id: $id}) WHERE f.retiredBy IS NOT NULL OR f.closedByUser = true RETURN f.id AS id",
                     id=pattern_id(slot, p["text"]),
                 ):
                     reason = PREVIOUSLY_CLOSED

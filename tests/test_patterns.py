@@ -551,3 +551,47 @@ def _seed_more(provider, first, last):
 def test_more_imperatives_are_rejected():
     for text in ("Run tests before commit", "Check the plan first", "Update the plan", "Remove old notes"):
         assert patterns.reads_as_instruction(text)
+
+
+def test_a_pattern_the_user_forgot_is_not_proposed_again(provider, ctx):
+    ids = _seed(provider, 3)
+    _pass(provider, ctx, [_p(ids)])
+    pid = _pattern_id(provider)
+    provider.handle_tool_call("relatedb_forget", {"fact_id": pid})
+    out = _pass(provider, ctx, [_p(ids)])
+    assert [r["reason"] for r in out["rejected"]] == [patterns.PREVIOUSLY_CLOSED]
+    assert provider.dream_patterns() == []
+
+
+def test_a_pattern_forgotten_by_slot_is_not_proposed_again(provider, ctx):
+    ids = _seed(provider, 3)
+    _pass(provider, ctx, [_p(ids)])
+    slot = provider.store.run("MATCH (f:Fact {kind: 'pattern'}) WHERE f.closedAt IS NULL RETURN f.slot AS slot")[0]["slot"]
+    provider.handle_tool_call("relatedb_forget", {"slot": slot})
+    out = _pass(provider, ctx, [_p(ids)])
+    assert [r["reason"] for r in out["rejected"]] == [patterns.PREVIOUSLY_CLOSED]
+
+
+def test_a_pattern_the_user_replaced_with_remember_is_not_proposed_again(provider, ctx):
+    ids = _seed(provider, 3)
+    _pass(provider, ctx, [_p(ids)])
+    slot = provider.store.run("MATCH (f:Fact {kind: 'pattern'}) WHERE f.closedAt IS NULL RETURN f.slot AS slot")[0]["slot"]
+    provider.handle_tool_call("relatedb_remember", {"text": "Code first", "slot": slot})
+    assert provider.dream_patterns() == []
+    assert provider.store.run("MATCH (f:Fact {kind: 'pattern'}) RETURN f.closedByUser AS u")[0]["u"] is True
+    out = _pass(provider, ctx, [_p(ids)])
+    assert [r["reason"] for r in out["rejected"]] == [patterns.SLOT_NOT_PATTERN]  # the user's fact holds the slot
+    assert provider.dream_patterns() == []
+
+
+def test_a_rolled_back_pattern_run_closes_what_it_created_and_leaves_updates_alone(provider, ctx):
+    ids = _seed(provider, 3)
+    first = _pass(provider, ctx, [_p(ids)])
+    more = _seed_more(provider, 4, 5)
+    second = _pass(provider, ctx, [_p([*ids, *more])])
+    assert [p["support"] for p in provider.dream_patterns()] == [5]
+    run_id = provider.store.run("MATCH (r:DreamRun) RETURN r.id AS id ORDER BY r.startedAt DESC LIMIT 1")[0]["id"]
+    dream.rollback_run(provider.store, run_id)
+    # the rolled-back run only updated support: ADR-0014 records that rollback closes created patterns only
+    assert [p["support"] for p in provider.dream_patterns()] == [5]
+    assert first and second

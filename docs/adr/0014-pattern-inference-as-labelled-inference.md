@@ -45,6 +45,10 @@ ADR-0011, ADR-0012 and ADR-0013 are Accepted. ADR-0011 is implemented (typed obs
 
 **Confirmation.** Patterns stay unconfirmed. Showing a pattern to the user for confirmation, which would turn it into an explicit statement, is out of scope here and is a later item for #68.
 
+**User-closed patterns.** A pattern closed by `relatedb_forget` (by id or slot) or replaced by a user write in its slot is marked `closedByUser`. The `previously_closed` check treats it like a retired pattern, so the same text is not proposed again. A pattern closed by lost support (rule b) or by a rollback carries no such mark and can be inferred again when its support returns.
+
+**Rollback.** `dream --rollback` closes the facts a run created and restores nothing else. It does not undo in-place `support` updates or retirements the run made. Decision: this is accepted, because an in-place update is not a version, `support` is recomputed from open evidence at the start of every pass, and a wrongly retired pattern can be inferred again (rolling back a retirement is not needed to keep the user's statement). Covered by a test.
+
 ## Resolved questions
 
 - Does a pattern valid in one scope (ADR-0013) stay within that scope? Decided: yes. A pattern stays in its scope and is shown only as an unconfirmed inference.

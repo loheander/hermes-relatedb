@@ -592,6 +592,12 @@ class RelateStore:
                     "MERGE (new)-[:SUPERSEDES]->(old)",
                     {**params, "revision": revision()},
                 )
+                # a pattern the user's own write replaced counts as closed by the user (ADR-0014)
+                conn.execute(
+                    "MATCH (new:Fact {id: $fact_id})-[:SUPERSEDES]->(old:Fact) "
+                    "WHERE old.kind = $kind AND old.slot = $old_slot AND old.closedAt = new.recordedAt SET old.closedByUser = true",
+                    {**params, "kind": PATTERN_KIND},
+                )
 
         return _op
 
@@ -814,6 +820,10 @@ class RelateStore:
                     {"slot": slot, "valid_to": valid_to, "closed_at": closed_at, "revision": revision},
                 )
             )
+            conn.execute(
+                "MATCH (f:Fact {slot: $slot}) WHERE f.closedAt = $closed_at AND f.kind = $kind SET f.closedByUser = true",
+                {"slot": slot, "closed_at": closed_at, "kind": PATTERN_KIND},
+            )
             return int(rows[0]["retracted"]) if rows else 0
 
         return self.submit(_op)
@@ -832,6 +842,10 @@ class RelateStore:
                     "RETURN count(f) AS closed",
                     {"id": fact_id, "valid_to": valid_to, "closed_at": closed_at, "revision": revision},
                 )
+            )
+            conn.execute(
+                "MATCH (f:Fact {id: $id}) WHERE f.closedAt = $closed_at AND f.kind = $kind SET f.closedByUser = true",
+                {"id": fact_id, "closed_at": closed_at, "kind": PATTERN_KIND},
             )
             return int(rows[0]["closed"]) if rows else 0
 

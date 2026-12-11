@@ -991,6 +991,7 @@ def run_dream(
     timeout: float | None = None,
     retries: int = 0,
     store: RelateStore | None = None,
+    run_extra: Mapping[str, Any] | None = None,
 ) -> DreamResult:
     """Run the lifecycle once against the profile's store; never raises for an expected failure.
 
@@ -999,6 +1000,7 @@ def run_dream(
     writes through it as the single writer, opens no handle of its own and leaves it open (ADR-0012).
     ``timeout`` (seconds) is passed to Hermes, which applies it per attempt; ``retries``
     adds plugin retries of a transient failure on top of the Hermes ones (ADR-0010).
+    ``run_extra`` adds properties to the DreamRun, such as the ``task`` tag of ADR-0017.
     """
     config = store.config if store is not None else _profile_config(home, db_path)
     if limit is not None:
@@ -1021,7 +1023,7 @@ def run_dream(
     try:
         return _run(
             store, ctx, config, embedder, route=route, route_error=route_error, mode=mode, dry_run=dry_run,
-            timeout=timeout, retries=max(0, int(retries)),
+            timeout=timeout, retries=max(0, int(retries)), run_extra=run_extra,
         )
     finally:
         if owned:
@@ -1062,6 +1064,7 @@ def _run(
     dry_run: bool,
     timeout: float | None = None,
     retries: int = 0,
+    run_extra: Mapping[str, Any] | None = None,
 ) -> DreamResult:
     started = _now()
     run_id = f"dr-{uuid.uuid4().hex[:12]}"
@@ -1078,7 +1081,7 @@ def _run(
             episodes=kwargs.pop("episodes", batch_ids), proposals=kwargs.pop("proposals", []),
             applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", []),
             failures=kwargs.pop("failures", []), after=kwargs.pop("after", None),
-            extra={**intended, "revision": run_revision, **kwargs.pop("extra", {})},
+            extra={**intended, "revision": run_revision, **(run_extra or {}), **kwargs.pop("extra", {})},
         )
 
     refusal = route_error or (route.refusal() if route is not None else None)
@@ -1414,6 +1417,10 @@ def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None
     With ``provider`` and ``dream_patterns`` also true, a second idle task, ``relatedb-dream-patterns``, runs
     the pattern pass of ``relatedb_memory.patterns`` (ADR-0014). Pattern inference needs ``dream``: with
     ``dream`` false nothing is registered.
+
+    With ``provider``, a third idle task, ``relatedb-dream-maintenance``, runs the maintenance pass of
+    ``relatedb_memory.maintenance`` (ADR-0017): the proposals lifecycle with correction proposals and
+    revision-checked apply, behind per-step switches (all on by default).
     """
     config = _current_config(provider)
     if config.dream_fallback == "refuse":
@@ -1443,6 +1450,8 @@ def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None
     )
     if config.dream_patterns and provider is not None:
         _register_pattern_task(ctx, provider, config)
+    if provider is not None:
+        _register_maintenance_task(ctx, provider, config)
 
 
 def _register_pattern_task(ctx: Any, provider: Any, config: _config.RelateDBConfig) -> None:
@@ -1461,6 +1470,32 @@ def _register_pattern_task(ctx: Any, provider: Any, config: _config.RelateDBConf
 
     ctx.register_idle_task(
         PATTERN_IDLE_TASK_NAME,
+        _idle,
+        interval_hours=config.dream_interval_hours,
+        min_idle_hours=config.dream_min_idle_hours,
+    )
+
+
+def _register_maintenance_task(ctx: Any, provider: Any, config: _config.RelateDBConfig) -> None:
+    """Register ``relatedb-dream-maintenance`` when at least one step is switched on (ADR-0017).
+
+    Registration happens at plugin load, so switching every step off deregisters the task on the next load.
+    """
+    from . import maintenance
+
+    if not maintenance.enabled(config):
+        return
+
+    def _idle(_run: Any) -> str:
+        if not maintenance.enabled(_current_config(provider)):
+            return "Dream maintenance is off."
+        if provider.active_config() is None:
+            return "Dream maintenance waits for the memory provider to be initialized."
+        outcome = maintenance.run_maintenance_pass(ctx, provider)
+        return f"{outcome['outcome']}: {outcome['message']}"
+
+    ctx.register_idle_task(
+        maintenance.MAINTENANCE_TASK_NAME,
         _idle,
         interval_hours=config.dream_interval_hours,
         min_idle_hours=config.dream_min_idle_hours,

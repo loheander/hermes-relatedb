@@ -228,6 +228,10 @@ Pattern inference (ADR-0014), a separate opt-in from `dream`; it needs `dream` a
 
 A pattern is a guess. Recall shows it only as `Inference (not confirmed, N sources): <text>`; it is never written to `USER.md`, never proposed, never in the system prompt, and an explicit statement that contradicts it retires it (it is closed, not deleted, and stays readable through `relatedb_as_of`). A project pattern (`pattern/<scope>/<topic>`) is recalled only in its own project; version 1 trusts the scope the model names (#68). A pattern whose text starts with an imperative verb or states a rule with "always" or "never" is rejected (`imperative_text`) and listed in the run's `rejected`.
 
+### `dream_maintenance_observations`, `dream_maintenance_corrections`, `dream_maintenance_apply`
+
+Switches of the maintenance task `relatedb-dream-maintenance` (ADR-0017), which runs after `dream` is on, next to the scoped task `relatedb-dream`. Booleans, all default `true`; env `RELATEDB_DREAM_MAINTENANCE_OBSERVATIONS`, `RELATEDB_DREAM_MAINTENANCE_CORRECTIONS`, `RELATEDB_DREAM_MAINTENANCE_APPLY`. The steps run in a fixed order: derive typed observations (wired by #101; nothing is derived yet), propose facts, corrections and profile entries, then apply the ones that pass the revision check. `apply` needs `corrections`: the opposite combination is rejected when the config loads. With `apply` off the task makes the model call and records the run, but applies nothing. The task is registered only with `dream` on and at least one switch on. A failed step is recorded and the later steps still run. Its runs have `mode` `maintenance`, and `dream --rollback <run-id>` reverts them like any other run.
+
 ### `dream_pattern_min_episodes`
 
 The fewest distinct original source episodes that must support a pattern. A positive integer, default `3`. Several observations from one episode count once, and a summary episode that `SUMMARISES` other episodes counts as those episodes, never as another one. A pattern that falls below the minimum because its supporting observations were superseded is closed at the start of the next pass.

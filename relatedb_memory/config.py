@@ -45,6 +45,7 @@ DEFAULT_DREAM_FALLBACK = "allow"
 DEFAULT_DREAM_CONTEXT_CHARS = 2000
 #: Pattern inference (ADR-0014) is its own opt-in, separate from ``dream``.
 DEFAULT_DREAM_PATTERNS = False
+DEFAULT_DREAM_MAINTENANCE_STEP = True  # ADR-0017: each maintenance step is on unless switched off
 #: Fewest distinct original episodes that support a pattern.
 DEFAULT_DREAM_PATTERN_MIN_EPISODES = 3
 #: Largest share of recalled facts that patterns may fill; lower than the observation share.
@@ -74,6 +75,9 @@ ENV_VARS = {
     "dream_context_chars": "RELATEDB_DREAM_CONTEXT_CHARS",
     "dream_patterns": "RELATEDB_DREAM_PATTERNS",
     "dream_pattern_min_episodes": "RELATEDB_DREAM_PATTERN_MIN_EPISODES",
+    "dream_maintenance_observations": "RELATEDB_DREAM_MAINTENANCE_OBSERVATIONS",
+    "dream_maintenance_corrections": "RELATEDB_DREAM_MAINTENANCE_CORRECTIONS",
+    "dream_maintenance_apply": "RELATEDB_DREAM_MAINTENANCE_APPLY",
     "dream_pattern_share": "RELATEDB_DREAM_PATTERN_SHARE",
     "project": "RELATEDB_PROJECT",
 }
@@ -106,6 +110,10 @@ class RelateDBConfig:
     dream_patterns: bool = DEFAULT_DREAM_PATTERNS
     dream_pattern_min_episodes: int = DEFAULT_DREAM_PATTERN_MIN_EPISODES
     dream_pattern_share: float = DEFAULT_DREAM_PATTERN_SHARE
+    #: Per-step switches of the maintenance task (ADR-0017): ``dream.maintenance.<step>``.
+    dream_maintenance_observations: bool = DEFAULT_DREAM_MAINTENANCE_STEP
+    dream_maintenance_corrections: bool = DEFAULT_DREAM_MAINTENANCE_STEP
+    dream_maintenance_apply: bool = DEFAULT_DREAM_MAINTENANCE_STEP
     #: The session scope from explicit configuration (ADR-0013); None means no project.
     project: str | None = None
 
@@ -296,6 +304,13 @@ def resolve_config(
     pattern_min_raw = pick("dream_pattern_min_episodes")
     pattern_share_raw = pick("dream_pattern_share")
     project_raw = pick("project")
+    maintenance = {
+        step: DEFAULT_DREAM_MAINTENANCE_STEP
+        if pick(f"dream_maintenance_{step}") is None
+        else _parse_bool(pick(f"dream_maintenance_{step}"), f"dream_maintenance_{step}")
+        for step in MAINTENANCE_STEPS
+    }
+    check_maintenance_switches(maintenance)
     return RelateDBConfig(
         hermes_home=home,
         db_path=db_path,
@@ -356,7 +371,22 @@ def resolve_config(
             else _parse_share(pattern_share_raw, "dream_pattern_share")
         ),
         project=None if project_raw is None else parse_scope(project_raw, "project"),
+        dream_maintenance_observations=maintenance["observations"],
+        dream_maintenance_corrections=maintenance["corrections"],
+        dream_maintenance_apply=maintenance["apply"],
     )
+
+
+MAINTENANCE_STEPS = ("observations", "corrections", "apply")
+
+
+def check_maintenance_switches(switches: Mapping[str, bool]) -> None:
+    """ADR-0017: ``apply`` requires ``corrections``; reject the opposite combination at load time."""
+    if switches.get("apply") and not switches.get("corrections"):
+        raise ValueError(
+            "dream_maintenance_apply requires dream_maintenance_corrections: "
+            "there is nothing to apply when correction proposals are off"
+        )
 
 
 _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
@@ -379,6 +409,9 @@ _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
     "dream_patterns": _parse_bool,
     "dream_pattern_min_episodes": lambda v, k: _parse_top_k(v, k),
     "dream_pattern_share": lambda v, k: _parse_share(v, k),
+    "dream_maintenance_observations": _parse_bool,
+    "dream_maintenance_corrections": _parse_bool,
+    "dream_maintenance_apply": _parse_bool,
     "project": lambda v, k: parse_scope(v, k),
 }
 
@@ -419,6 +452,12 @@ def write_yaml_section(hermes_home: str | os.PathLike[str], values: Mapping[str,
     effective_path = clean["db_path"] if "db_path" in clean else section.get("db_path")
     if effective_path is not None and str(effective_path).strip() != "":
         validate_db_path_for_format(effective_path, effective_fmt, hermes_home=hermes_home)
+    switches = {}
+    for step in MAINTENANCE_STEPS:
+        key = f"dream_maintenance_{step}"
+        raw = clean[key] if key in clean else section.get(key)
+        switches[step] = DEFAULT_DREAM_MAINTENANCE_STEP if raw is None else _parse_bool(raw, key)
+    check_maintenance_switches(switches)
     for key, value in clean.items():
         if value is None:
             section.pop(key, None)

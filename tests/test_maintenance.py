@@ -132,6 +132,8 @@ def test_idle_task_applies_a_correction_and_records_a_maintenance_run(provider, 
     assert _profiles(provider) == ["Prefers short answers"]
     (run,) = provider.store.run("MATCH (r:DreamRun) RETURN r.mode AS mode, r.outcome AS outcome")
     assert run == {"mode": "maintenance", "outcome": "completed"}
+    (tagged,) = provider.store.run("MATCH (r:DreamRun) RETURN r.task AS task, r.observationsStale AS stale")
+    assert tagged == {"task": TASK, "stale": None}
 
 
 def test_a_stale_correction_is_not_applied(provider, ctx):
@@ -199,6 +201,10 @@ def test_a_failed_observation_step_is_recorded_and_the_later_steps_run(provider,
         "MATCH (r:DreamRun) WHERE r.outcome = 'failed' RETURN r.step AS step, r.observationsStale AS stale, r.failures AS f"
     )
     assert len(failed) == 1 and failed[0]["step"] == "observations" and failed[0]["stale"] is True
+    (step2,) = provider.store.run(
+        "MATCH (r:DreamRun) WHERE r.outcome = 'completed' RETURN r.task AS task, r.observationsStale AS stale"
+    )
+    assert step2 == {"task": TASK, "stale": True}
 
 
 def test_the_observation_step_is_a_seam_that_a_later_step_can_replace(provider, ctx):

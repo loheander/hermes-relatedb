@@ -112,6 +112,7 @@ def run_maintenance_pass(
             result = _dream.run_dream(
                 ctx, mode=MAINTENANCE_RUN_MODE, dry_run=not apply, embedder=provider.embedder,
                 store=provider.store, timeout=timeout,
+                run_extra={"task": MAINTENANCE_TASK_NAME, **({"observationsStale": True} if stale else {})},
             )
             step: StepResult = {
                 "step": STEP_PROPOSALS, "status": result.outcome, "run_id": result.run_id, "applied": result.applied,

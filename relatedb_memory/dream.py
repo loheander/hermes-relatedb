@@ -991,6 +991,7 @@ def run_dream(
     timeout: float | None = None,
     retries: int = 0,
     store: RelateStore | None = None,
+    run_extra: Mapping[str, Any] | None = None,
 ) -> DreamResult:
     """Run the lifecycle once against the profile's store; never raises for an expected failure.
 
@@ -999,6 +1000,7 @@ def run_dream(
     writes through it as the single writer, opens no handle of its own and leaves it open (ADR-0012).
     ``timeout`` (seconds) is passed to Hermes, which applies it per attempt; ``retries``
     adds plugin retries of a transient failure on top of the Hermes ones (ADR-0010).
+    ``run_extra`` adds properties to the DreamRun, such as the ``task`` tag of ADR-0017.
     """
     config = store.config if store is not None else _profile_config(home, db_path)
     if limit is not None:
@@ -1021,7 +1023,7 @@ def run_dream(
     try:
         return _run(
             store, ctx, config, embedder, route=route, route_error=route_error, mode=mode, dry_run=dry_run,
-            timeout=timeout, retries=max(0, int(retries)),
+            timeout=timeout, retries=max(0, int(retries)), run_extra=run_extra,
         )
     finally:
         if owned:
@@ -1062,6 +1064,7 @@ def _run(
     dry_run: bool,
     timeout: float | None = None,
     retries: int = 0,
+    run_extra: Mapping[str, Any] | None = None,
 ) -> DreamResult:
     started = _now()
     run_id = f"dr-{uuid.uuid4().hex[:12]}"
@@ -1078,7 +1081,7 @@ def _run(
             episodes=kwargs.pop("episodes", batch_ids), proposals=kwargs.pop("proposals", []),
             applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", []),
             failures=kwargs.pop("failures", []), after=kwargs.pop("after", None),
-            extra={**intended, "revision": run_revision, **kwargs.pop("extra", {})},
+            extra={**intended, "revision": run_revision, **(run_extra or {}), **kwargs.pop("extra", {})},
         )
 
     refusal = route_error or (route.refusal() if route is not None else None)

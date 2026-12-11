@@ -4,7 +4,7 @@
 scoped task ``relatedb-dream`` (ADR-0013, unchanged) and the pattern task ``relatedb-dream-patterns``
 (ADR-0014). ``run_maintenance_pass`` runs three steps in a fixed order:
 
-1. derive typed observations (ADR-0011): the seam ``derive_observations_step``, wired by #101;
+1. derive typed observations (ADR-0011): ``derive_observations_step`` calls ``dream.derive_observations`` with the route check on (#101);
 2. run the proposals lifecycle of ADR-0009 including correction proposals (ADR-0012);
 3. apply what passes the ADR-0012 revision check.
 
@@ -44,13 +44,29 @@ def enabled(config: Any) -> bool:
     )
 
 
-def derive_observations_step(ctx: Any, provider: Any) -> StepResult:
-    """Step 1 seam: derive typed observations. #101 replaces the body; the contract stays.
+def derive_observations_step(ctx: Any, provider: Any, *, timeout: float | None = None) -> StepResult:
+    """Step 1: derive typed observations (ADR-0011) through the provider's store.
 
-    Return ``{"step": "observations", "status": "completed" | "skipped", ...}``; raise on failure, and
-    the pass records it and continues. Until #101 lands nothing is derived here.
+    Calls ``dream.derive_observations`` with the route check on, so the ADR-0010 refusal and, with
+    ``dream_fallback: refuse``, the ADR-0016 strict checks apply before any model call, exactly as in
+    ``run_dream``. The run writes its own DreamRun tagged with the task. Returns
+    ``{"step": "observations", "status", "run_id", ...}`` where status is the run's outcome
+    (completed, skipped, refused or failed); the pass treats failed and refused as stale input.
     """
-    return {"step": STEP_OBSERVATIONS, "status": "pending", "message": "observation derivation is not wired yet (#101)"}
+    result = _dream.derive_observations(
+        ctx, embedder=provider.embedder, store=provider.store, timeout=timeout, route_check=True, only_new=True,
+        run_extra={"task": MAINTENANCE_TASK_NAME},
+    )
+    step: StepResult = {
+        "step": STEP_OBSERVATIONS, "status": result["outcome"], "run_id": result["run_id"],
+        "created": len(result["created"]), "rejected": len(result["rejected"]),
+        "unchanged": len(result["unchanged"]),
+    }
+    if result.get("error"):
+        step["error"] = result["error"]
+    if result.get("reason") or result.get("error"):
+        step["reason"] = result.get("reason") or result["error"]
+    return step
 
 
 def _record_failed_step(provider: Any, step: str, message: str, *, stale: bool) -> str | None:
@@ -93,7 +109,9 @@ def run_maintenance_pass(
 
     if config.dream_maintenance_observations:
         try:
-            steps.append((observations or derive_observations_step)(ctx, provider))
+            step1 = (observations or (lambda c, p: derive_observations_step(c, p, timeout=timeout)))(ctx, provider)
+            steps.append(step1)
+            stale = step1.get("status") in ("failed", "refused")
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             _LOG.warning("relatedb maintenance: observation step failed: %s", message)

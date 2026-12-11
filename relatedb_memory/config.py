@@ -43,6 +43,12 @@ DREAM_FALLBACK_MODES = ("allow", "refuse")
 DEFAULT_DREAM_FALLBACK = "allow"
 #: Most Unicode characters (code points) of the maintained Dream context per scope (ADR-0013).
 DEFAULT_DREAM_CONTEXT_CHARS = 2000
+#: Pattern inference (ADR-0014) is its own opt-in, separate from ``dream``.
+DEFAULT_DREAM_PATTERNS = False
+#: Fewest distinct original episodes that support a pattern.
+DEFAULT_DREAM_PATTERN_MIN_EPISODES = 3
+#: Largest share of recalled facts that patterns may fill; lower than the observation share.
+DEFAULT_DREAM_PATTERN_SHARE = 0.15
 
 CONFIG_FILENAME = "config.yaml"
 PROVIDER_NAME = "relatedb-memory"
@@ -66,6 +72,9 @@ ENV_VARS = {
     "dream_batch_size": "RELATEDB_DREAM_BATCH_SIZE",
     "dream_fallback": "RELATEDB_DREAM_FALLBACK",
     "dream_context_chars": "RELATEDB_DREAM_CONTEXT_CHARS",
+    "dream_patterns": "RELATEDB_DREAM_PATTERNS",
+    "dream_pattern_min_episodes": "RELATEDB_DREAM_PATTERN_MIN_EPISODES",
+    "dream_pattern_share": "RELATEDB_DREAM_PATTERN_SHARE",
     "project": "RELATEDB_PROJECT",
 }
 
@@ -94,6 +103,9 @@ class RelateDBConfig:
     dream_batch_size: int = DEFAULT_DREAM_BATCH_SIZE
     dream_fallback: str = DEFAULT_DREAM_FALLBACK
     dream_context_chars: int = DEFAULT_DREAM_CONTEXT_CHARS
+    dream_patterns: bool = DEFAULT_DREAM_PATTERNS
+    dream_pattern_min_episodes: int = DEFAULT_DREAM_PATTERN_MIN_EPISODES
+    dream_pattern_share: float = DEFAULT_DREAM_PATTERN_SHARE
     #: The session scope from explicit configuration (ADR-0013); None means no project.
     project: str | None = None
 
@@ -280,6 +292,9 @@ def resolve_config(
     batch_raw = pick("dream_batch_size")
     fallback_raw = pick("dream_fallback")
     context_raw = pick("dream_context_chars")
+    patterns_raw = pick("dream_patterns")
+    pattern_min_raw = pick("dream_pattern_min_episodes")
+    pattern_share_raw = pick("dream_pattern_share")
     project_raw = pick("project")
     return RelateDBConfig(
         hermes_home=home,
@@ -329,6 +344,17 @@ def resolve_config(
             if context_raw is None
             else _parse_top_k(context_raw, "dream_context_chars")
         ),
+        dream_patterns=DEFAULT_DREAM_PATTERNS if patterns_raw is None else _parse_bool(patterns_raw, "dream_patterns"),
+        dream_pattern_min_episodes=(
+            DEFAULT_DREAM_PATTERN_MIN_EPISODES
+            if pattern_min_raw is None
+            else _parse_top_k(pattern_min_raw, "dream_pattern_min_episodes")
+        ),
+        dream_pattern_share=(
+            DEFAULT_DREAM_PATTERN_SHARE
+            if pattern_share_raw is None
+            else _parse_share(pattern_share_raw, "dream_pattern_share")
+        ),
         project=None if project_raw is None else parse_scope(project_raw, "project"),
     )
 
@@ -350,6 +376,9 @@ _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
     "dream_batch_size": lambda v, k: _parse_top_k(v, k),
     "dream_fallback": lambda v, k: _parse_choice(v, k, DREAM_FALLBACK_MODES),
     "dream_context_chars": lambda v, k: _parse_top_k(v, k),
+    "dream_patterns": _parse_bool,
+    "dream_pattern_min_episodes": lambda v, k: _parse_top_k(v, k),
+    "dream_pattern_share": lambda v, k: _parse_share(v, k),
     "project": lambda v, k: parse_scope(v, k),
 }
 

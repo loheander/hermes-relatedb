@@ -34,6 +34,7 @@ from .schema import (
 DEFAULT_CAPTURED_SHARE = 0.5
 #: Default share of ``k`` that derived observations may fill in recall (ADR-0011).
 DEFAULT_OBSERVATION_SHARE = 0.25
+DEFAULT_PATTERN_SHARE = 0.15
 #: What recall prints for a slot a rollback left without an open fact (ADR-0012).
 NO_CONFIRMED_DECISION = "No confirmed decision"
 RECALL_POOL_FACTOR = 10
@@ -113,13 +114,34 @@ def decision_slot(scope: str, topic: str) -> str:
     return f"{DECISION_SLOT_PREFIX}{scope}/{topic}"
 
 
-def visible_in_scope(slot: str | None, scope: str | None) -> bool:
-    """Whether a fact in ``slot`` may be recalled by a session of ``scope`` (ADR-0013).
+#: Inferred patterns live in ``pattern/<topic>`` (personal) or ``pattern/<scope>/<topic>`` (ADR-0014).
+PATTERN_SLOT_PREFIX = "pattern/"
+PATTERN_KIND = "pattern"
 
-    A fact outside ``dream/`` is unscoped and always visible. A decision is visible only in
-    its own scope; a session with no scope sees no decision.
+
+def pattern_slot(scope: str | None, topic: str) -> str:
+    return f"{PATTERN_SLOT_PREFIX}{scope}/{topic}" if scope else f"{PATTERN_SLOT_PREFIX}{topic}"
+
+
+def pattern_scope(slot: str | None) -> str | None:
+    """The scope named by a pattern slot; None for a personal pattern. Topics and scopes hold no ``/``."""
+    parts = (slot or "").split("/")
+    return parts[1] if len(parts) >= 3 else None
+
+
+def visible_in_scope(slot: str | None, scope: str | None) -> bool:
+    """Whether a fact in ``slot`` may be recalled by a session of ``scope`` (ADR-0013, ADR-0014).
+
+    A fact outside ``dream/`` and ``pattern/`` is unscoped and always visible. A decision is visible
+    only in its own scope; a session with no scope sees no decision. A pattern with a scope follows
+    the same rule; a personal pattern (no scope) is visible everywhere.
     """
-    if not slot or not slot.startswith(DECISION_SLOT_PREFIX):
+    if not slot:
+        return True
+    if slot.startswith(PATTERN_SLOT_PREFIX):
+        owner = pattern_scope(slot)
+        return owner is None or owner == scope
+    if not slot.startswith(DECISION_SLOT_PREFIX):
         return True
     return scope is not None and slot.startswith(f"{DECISION_SLOT_PREFIX}{scope}/")
 
@@ -343,11 +365,19 @@ class RelateStore:
         at: str,
         text: str,
         mentions: Sequence[str] = (),
+        summarises: Sequence[str] = (),
     ) -> None:
-        """Idempotently upsert an ``:Episode`` and its ``:MENTIONS`` entity links."""
+        """Idempotently upsert an ``:Episode`` and its ``:MENTIONS`` entity links.
+
+        ``summarises`` names the existing episodes this one summarises; each becomes a
+        ``(:Episode)-[:SUMMARISES]->(:Episode)`` link (ADR-0014).
+        """
         if kind not in EPISODE_KINDS:
             raise ValueError(f"Unsupported episode kind {kind!r}; expected one of {sorted(EPISODE_KINDS)}")
         mention_keys = list(dict.fromkeys(mentions))
+        summarised = list(dict.fromkeys(summarises))
+        if episode_id in summarised:
+            raise ValueError("An episode cannot summarise itself")
 
         def _op(conn: Any) -> None:
             conn.execute(
@@ -367,6 +397,26 @@ class RelateStore:
                     "MERGE (e:Entity {key: $key}) "
                     "MERGE (ep)-[:MENTIONS]->(e)",
                     {"episode_id": episode_id, "key": key},
+                )
+            for original in summarised:
+                conn.execute(
+                    "MATCH (s:Episode {id: $episode_id}), (o:Episode {id: $original}) MERGE (s)-[:SUMMARISES]->(o)",
+                    {"episode_id": episode_id, "original": original},
+                )
+
+        self.submit(_op)
+
+    def link_summary(self, *, summary_id: str, summarises: Sequence[str]) -> None:
+        """Idempotently link an existing episode to the episodes it summarises (ADR-0014)."""
+        if summary_id in summarises:
+            raise ValueError("An episode cannot summarise itself")
+        originals = list(dict.fromkeys(summarises))
+
+        def _op(conn: Any) -> None:
+            for original in originals:
+                conn.execute(
+                    "MATCH (s:Episode {id: $summary}), (o:Episode {id: $original}) MERGE (s)-[:SUMMARISES]->(o)",
+                    {"summary": summary_id, "original": original},
                 )
 
         self.submit(_op)
@@ -627,6 +677,119 @@ class RelateStore:
             )
         )
 
+    def pattern_write_op(
+        self,
+        *,
+        pattern_id: str,
+        text: str,
+        slot: str,
+        support: int,
+        observations: Sequence[str],
+        episodes: Sequence[str],
+        recorded_at: str,
+        vec: str | None,
+        run_id: str | None = None,
+    ) -> Callable[[Any], None]:
+        """Return the worker-thread function that writes one pattern (ADR-0014).
+
+        A pattern is a ``:Fact`` with ``kind`` ``pattern`` and origin ``dream`` in ``slot``
+        (``pattern/<topic>`` or ``pattern/<scope>/<topic>``). ``observations`` are the open
+        observation facts it cites and ``episodes`` the distinct original episodes behind them; both
+        become ``DERIVED_FROM`` links, and the first episode is the ``FROM`` episode recall needs.
+        ``support`` is computed by the caller. An open fact already in the slot is superseded, as for
+        any fact; the write is a merge on ``pattern_id``.
+        """
+        if not observations or not episodes:
+            raise ValueError("A pattern needs at least one supporting observation and episode")
+        write_fact = self.fact_write_op(
+            fact_id=pattern_id,
+            text=text,
+            slot=slot,
+            valid_from=recorded_at,
+            recorded_at=recorded_at,
+            episode_id=episodes[0],
+            about_keys=(),
+            vec=vec,
+            supersedes_slot=None,
+            origin=sorted(OBSERVATION_ORIGINS)[0],
+            run_id=run_id,
+        )
+        update = self.pattern_update_op(
+            pattern_id=pattern_id, support=support, observations=observations, episodes=episodes, kind=PATTERN_KIND
+        )
+
+        def _op(conn: Any) -> None:
+            write_fact(conn)
+            update(conn)
+
+        return _op
+
+    @staticmethod
+    def pattern_update_op(
+        *,
+        pattern_id: str,
+        support: int,
+        observations: Sequence[str] = (),
+        episodes: Sequence[str] = (),
+        kind: str | None = None,
+    ) -> Callable[[Any], None]:
+        """Return the function that sets a pattern's ``support`` and adds ``DERIVED_FROM`` links in place.
+
+        The kind is set once, at creation (``kind`` given, on a fact with no kind), and never rewritten, so
+        repetition cannot change what a pattern is. Raising ``support`` is not a new version and does not
+        advance the store revision.
+        """
+
+        def _op(conn: Any) -> None:
+            if kind is not None:
+                conn.execute(
+                    "MATCH (f:Fact {id: $id}) WHERE f.kind IS NULL SET f.kind = $kind",
+                    {"id": pattern_id, "kind": kind},
+                )
+            conn.execute(
+                "MATCH (f:Fact {id: $id}) WHERE f.kind = $pattern SET f.support = $support",
+                {"id": pattern_id, "support": int(support), "pattern": PATTERN_KIND},
+            )
+            for source in dict.fromkeys(observations):
+                conn.execute(
+                    "MATCH (p:Fact {id: $id}), (o:Observation {id: $source}) MERGE (p)-[:DERIVED_FROM]->(o)",
+                    {"id": pattern_id, "source": source},
+                )
+            for source in dict.fromkeys(episodes):
+                conn.execute(
+                    "MATCH (p:Fact {id: $id}), (e:Episode {id: $source}) MERGE (p)-[:DERIVED_FROM]->(e)",
+                    {"id": pattern_id, "source": source},
+                )
+
+        return _op
+
+    @staticmethod
+    def pattern_close_op(*, pattern_id: str, closed_at: str, retired_by: str | None = None) -> Callable[[Any], int]:
+        """Return the function that closes one open pattern without deleting it or its links (ADR-0014).
+
+        ``retired_by`` is the id of the explicit statement that retired it; a pattern closed for lost support has none.
+        """
+
+        def _op(conn: Any) -> int:
+            if not list(
+                conn.execute(
+                    "MATCH (f:Fact {id: $id}) WHERE f.closedAt IS NULL AND f.kind = $kind RETURN f.id AS id",
+                    {"id": pattern_id, "kind": PATTERN_KIND},
+                )
+            ):
+                return 0
+            revision = bump_revision(conn)
+            conn.execute(
+                "MATCH (f:Fact {id: $id}) "
+                "SET f.validTo = $at, f.closedAt = $at, f.revision = $revision",
+                {"id": pattern_id, "at": closed_at, "revision": revision},
+            )
+            if retired_by is not None:
+                conn.execute("MATCH (f:Fact {id: $id}) SET f.retiredBy = $by", {"id": pattern_id, "by": retired_by})
+            return 1
+
+        return _op
+
     def retract_slot(self, *, slot: str, valid_to: str, closed_at: str) -> int:
         """Close the active fact in ``slot`` without deleting it; return count closed."""
 
@@ -747,6 +910,7 @@ class RelateStore:
         captured_share: float = DEFAULT_CAPTURED_SHARE,
         dedupe: bool = False,
         observation_share: float = DEFAULT_OBSERVATION_SHARE,
+        pattern_share: float = DEFAULT_PATTERN_SHARE,
         scope: str | None = None,
     ) -> list[dict[str, Any]]:
         """Run pre-filtered vector recall over open facts (``closedAt IS NULL``).
@@ -766,6 +930,11 @@ class RelateStore:
         User-speaker observations sort ahead of assistant-speaker ones at any score.
         Each observation hit carries ``kind``, ``speaker`` and ``support``.
 
+        Inferred patterns (``kind`` ``pattern``, ADR-0014) come last and fill at most
+        ``max(1, floor(k * pattern_share))`` of the ``k`` results, or none when ``pattern_share`` is 0,
+        within the room the other facts leave. A pattern hit carries ``kind`` and ``support``. A pattern
+        with a scope is returned only for its own scope; a personal pattern for every session.
+
         With ``dedupe`` each duplicate cluster yields one hit, the canonical fact,
         carrying ``seen``: the number of distinct episodes that support it (ADR-0008).
         """
@@ -783,6 +952,12 @@ class RelateStore:
             or not 0 <= observation_share <= 1
         ):
             raise ValueError(f"observation_share must be between 0 and 1, got {observation_share!r}")
+        if (
+            isinstance(pattern_share, bool)
+            or not isinstance(pattern_share, (int, float))
+            or not 0 <= pattern_share <= 1
+        ):
+            raise ValueError(f"pattern_share must be between 0 and 1, got {pattern_share!r}")
         vec = format_vector(query_vector, expected_dim=self._embedding_dim)
         # Over-fetch so deliberate facts are not crowded out of the candidate pool.
         pool = k if captured_share >= 1 and observation_share <= 0 else max(k * RECALL_POOL_FACTOR, RECALL_POOL_MIN)
@@ -809,11 +984,16 @@ class RelateStore:
             rows = [r for r in self._collapse_duplicates(rows) if visible_in_scope(r["slot"], scope)]
         captured_cap = 0 if captured_share <= 0 else max(1, int(k * captured_share))
         observation_cap = 0 if observation_share <= 0 else max(1, int(k * observation_share))
+        pattern_cap = 0 if pattern_share <= 0 else max(1, int(k * pattern_share))
         hits: list[dict[str, Any]] = []
         observations: list[dict[str, Any]] = []
+        patterns: list[dict[str, Any]] = []
         captured = 0
         for row in rows:
             origin = row["origin"] or origin_for_episode_kind(row["ep_kind"])
+            if row["kind"] == PATTERN_KIND:
+                patterns.append(self._hit(row, origin, dedupe))
+                continue
             if origin in OBSERVATION_ORIGINS and not (row["slot"] or "").startswith(DECISION_SLOT_PREFIX):
                 observations.append(self._hit(row, origin, dedupe))
                 continue
@@ -828,6 +1008,9 @@ class RelateStore:
             # The user's own words outrank an assistant's reading of them at any score.
             observations.sort(key=lambda h: (h["speaker"] != "user", -h["score"], h["id"]))
             hits.extend(observations[: min(observation_cap, k - len(hits))])
+        if patterns and len(hits) < k:
+            patterns.sort(key=lambda h: (-h["score"], h["id"]))
+            hits.extend(patterns[: min(pattern_cap, k - len(hits))])
         hits = [h for h in self._with_conflict_partners(hits, dedupe) if visible_in_scope(h["slot"], scope)]
         room = k - len(hits)
         if room > 0:
@@ -873,6 +1056,7 @@ class RelateStore:
         rows = self.run(
             "MATCH (f:Fact)-[:PROPOSED_BY]->(r:DreamRun) "
             "WHERE r.rolledBackAt IS NOT NULL AND f.slot IS NOT NULL AND f.closedAt = r.rolledBackAt "
+            "AND NOT f.slot STARTS WITH 'pattern/' "
             "RETURN f.slot AS slot, f.embedding AS vec"
         )
         slots = sorted({r["slot"] for r in rows})
@@ -927,7 +1111,9 @@ class RelateStore:
         }
         if dedupe:
             hit["seen"] = row["seen"]
-        if origin in OBSERVATION_ORIGINS:
+        if row.get("kind") == PATTERN_KIND:
+            hit.update(kind=PATTERN_KIND, support=row.get("support"))
+        elif origin in OBSERVATION_ORIGINS:
             hit.update(kind=row.get("kind"), speaker=row.get("speaker"), support=row.get("support"))
         if row.get("conflicts"):
             hit["conflicts"] = list(row["conflicts"])

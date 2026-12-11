@@ -35,7 +35,6 @@ from . import config as _config
 from . import dream as _dream
 from . import strict as _strict
 from .embedder import Embedder, format_vector
-from .route import HOW_TO_SET, RouteUnavailable, SlotRoute, resolve_route
 from .store import DECISION_SLOT_PREFIX, RelateStore, decision_slot
 
 _LOG = logging.getLogger(__name__)
@@ -334,17 +333,7 @@ def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) ->
     strict = config.dream_fallback == "refuse"
     if strict:
         _strict.register_hooks(ctx)
-    route: SlotRoute | None
-    try:
-        route = resolve_route(ctx, _dream.TASK_KEY)
-        refusal: tuple[str | None, str] | None = None
-        if route.refusal():
-            refusal = (None, f"Dream Mode refused: {route.refusal()}. {HOW_TO_SET}")
-        elif strict and (strict_refusal := _dream._strict_refusal(route)) is not None:
-            refusal = strict_refusal
-    except RouteUnavailable as exc:
-        route = None
-        refusal = (None, f"Dream Mode refused: cannot resolve the route of auxiliary task {_dream.TASK_KEY!r}: {exc}")
+    route, refusal = _dream.pass_route(ctx, strict)
 
     started = _dream._now()
     run_id = f"dr-{uuid.uuid4().hex[:12]}"

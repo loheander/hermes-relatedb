@@ -286,6 +286,10 @@ def _format_recall_block(hits: list[dict[str, Any]]) -> str:
         if hit.get("unconfirmed"):
             lines.append(f"- {hit['text']} for {hit['slot']} (slot={hit['slot']}; a Dream run was rolled back)")
             continue
+        if hit.get("kind") == "pattern":
+            # A pattern is only ever an unconfirmed inference with its source count (ADR-0014).
+            lines.append(f"- Inference (not confirmed, {hit.get('support') or 0} sources): {hit['text']}")
+            continue
         line = f"- {hit['text']}"
         meta: list[str] = []
         if hit.get("slot"):
@@ -429,6 +433,13 @@ class RelateDBMemoryProvider(_Base):
     def system_prompt_block(self) -> str:
         return _STATIC_SYSTEM_PROMPT
 
+    def _pattern_share(self) -> float:
+        """The share of recall inferred patterns may fill: 0 unless Dream Mode and pattern inference are on (ADR-0014)."""
+        config = self._config
+        if config is None or not (config.dream and config.dream_patterns):
+            return 0.0
+        return config.dream_pattern_share
+
     def queue_prefetch(self, query: str, session_id: str | None = None) -> None:
         if self._config is None:
             return
@@ -453,6 +464,7 @@ class RelateDBMemoryProvider(_Base):
                     captured_share=self._config.captured_share,
                     dedupe=self._config.dedupe,
                     observation_share=self._config.observation_share,
+                    pattern_share=self._pattern_share(),
                     scope=scope,
                 )
             except Exception:
@@ -498,6 +510,7 @@ class RelateDBMemoryProvider(_Base):
                 captured_share=self._config.captured_share,
                 dedupe=self._config.dedupe,
                 observation_share=self._config.observation_share,
+                pattern_share=self._pattern_share(),
                 scope=self._scope,
             )
 
@@ -525,6 +538,17 @@ class RelateDBMemoryProvider(_Base):
         from . import scoped
 
         return scoped.list_proposals(self.store)
+
+    def dream_patterns(self, include_closed: bool = False) -> list[dict[str, Any]]:
+        """The inferred patterns (ADR-0014): ``{"id", "topic", "scope", "text", "type": "pattern", "status", "support", "sources"}``.
+
+        ``status`` is ``open`` or ``closed``; closed ones are listed only with ``include_closed``.
+        ``support`` is the number of distinct original source episodes, ``sources`` the ids of the supporting
+        observations and of those episodes. A pattern never appears in ``dream_proposals()``.
+        """
+        from . import patterns
+
+        return patterns.list_patterns(self.store, include_closed=include_closed)
 
     def approve_dream_proposal(self, proposal_id: str) -> dict[str, Any]:
         """Approve a proposal: the only path that writes ``USER.md`` (ADR-0013).
@@ -898,6 +922,7 @@ class RelateDBMemoryProvider(_Base):
                 observation_share=(
                     self._config.observation_share if self._config else _config.DEFAULT_OBSERVATION_SHARE
                 ),
+                pattern_share=self._pattern_share(),
             )
             return json.dumps({"results": hits}, default=str)
 
@@ -1108,6 +1133,30 @@ class RelateDBMemoryProvider(_Base):
                 "default": _config.DEFAULT_DREAM_CONTEXT_CHARS,
                 "type": "integer",
                 "minimum": 1,
+            },
+            {
+                "key": "dream_patterns",
+                "description": (
+                    "Pattern inference: also look for tendencies that recur across several conversations and "
+                    "recall them as unconfirmed inferences (needs dream; calls the model once more per run)"
+                ),
+                "default": _config.DEFAULT_DREAM_PATTERNS,
+                "type": "boolean",
+            },
+            {
+                "key": "dream_pattern_min_episodes",
+                "description": "Fewest distinct original episodes that must support a pattern",
+                "default": _config.DEFAULT_DREAM_PATTERN_MIN_EPISODES,
+                "type": "integer",
+                "minimum": 1,
+            },
+            {
+                "key": "dream_pattern_share",
+                "description": "Largest share of recalled facts that inferred patterns may fill (0 to 1)",
+                "default": _config.DEFAULT_DREAM_PATTERN_SHARE,
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
             },
             {
                 "key": "project",

@@ -428,3 +428,14 @@ def test_observation_share_default_env_and_validation(tmp_path):
     for bad in ("2", "-0.1", "lots"):
         with pytest.raises(ValueError, match="observation_share"):
             resolve(tmp_path, {"RELATEDB_OBSERVATION_SHARE": bad})
+
+
+def test_setup_offers_patterns_apart_from_dream_and_off_by_default(plugin_module, schema_module):
+    fields = {f["key"]: f for f in plugin_module.RelateDBMemoryProvider().get_config_schema()}
+    assert fields["dream_patterns"]["default"] is False and fields["dream"]["default"] is False
+    assert fields["dream_pattern_min_episodes"]["default"] == 3
+    assert fields["dream_pattern_share"]["default"] == 0.15
+    dashboard = {f.key: f for f in schema_module.CONFIG_SCHEMA.fields}
+    assert dashboard["dream_patterns"].default == "false" and dashboard["dream_patterns"].group == "Dream Mode"
+    assert dashboard["dream_pattern_min_episodes"].default == "3"
+    assert dashboard["dream_pattern_share"].default == "0.15"

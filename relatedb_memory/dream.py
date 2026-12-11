@@ -39,6 +39,10 @@ Scoped decisions and fresh-session context (ADR-0013): ``register(ctx, provider)
 scoped pass of ``relatedb_memory.scoped`` instead of the lifecycle, which stays available through
 the ``dream`` command.
 
+Pattern inference (ADR-0014): with ``dream_patterns`` also on, ``register(ctx, provider)`` adds the idle task
+``relatedb-dream-patterns``, which runs ``relatedb_memory.patterns.run_pattern_pass``: labelled, unconfirmed
+inferences over several episodes, kept apart from facts, decisions and ``USER.md``.
+
 Strict route mode (ADR-0016, ``dream_fallback: refuse``): the run refuses before any
 call when the slot has a ``fallback_chain`` or when nothing prevents the implicit
 main-model fallback (``relatedb_memory.strict``). The call runs inside a Dream scope
@@ -73,6 +77,8 @@ _LOG = logging.getLogger(__name__)
 
 TASK_KEY = "relatedb_consolidation"  # the same key as ``route.TASK_KEY``
 IDLE_TASK_NAME = "relatedb-dream"
+#: The second idle task, registered only when ``dream_patterns`` is on (ADR-0014).
+PATTERN_IDLE_TASK_NAME = "relatedb-dream-patterns"
 SCHEMA_NAME = "relatedb_dream_proposals"
 PROPOSAL_KINDS = ("fact", "correction", "profile")
 CORRECTION_CERTAINTIES = ("clear", "ambiguous")
@@ -1218,6 +1224,24 @@ def _strict_refusal(route: SlotRoute) -> tuple[str, str] | None:
     return None
 
 
+def pass_route(ctx: Any, strict: bool) -> tuple[SlotRoute | None, tuple[str | None, str] | None]:
+    """Read the route of the consolidation slot without a call and say whether a pass must refuse.
+
+    Returns ``(route, refusal)``: ``refusal`` is ``(reason or None, message)`` when the pass must not call
+    the model (ADR-0010, and with ``strict`` ADR-0016), else None. ``route`` is None only when it cannot be
+    resolved. Shared by the scoped pass and the pattern pass.
+    """
+    try:
+        route = resolve_route(ctx, TASK_KEY)
+    except RouteUnavailable as exc:
+        return None, (None, f"Dream Mode refused: cannot resolve the route of auxiliary task {TASK_KEY!r}: {exc}")
+    if route.refusal():
+        return route, (None, f"Dream Mode refused: {route.refusal()}. {HOW_TO_SET}")
+    if strict and (strict_refusal := _strict_refusal(route)) is not None:
+        return route, strict_refusal
+    return route, None
+
+
 def _bare_model(model: str) -> str:
     return model.strip().lower().rsplit("/", 1)[-1]
 
@@ -1386,6 +1410,10 @@ def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None
     With ``provider``, the memory provider that holds the store, the idle task runs the scoped pass
     (``relatedb_memory.scoped``, ADR-0013) through that provider's store; without it, the idle task
     runs the lifecycle of ADR-0009. The manual ``dream`` command always runs the lifecycle.
+
+    With ``provider`` and ``dream_patterns`` also true, a second idle task, ``relatedb-dream-patterns``, runs
+    the pattern pass of ``relatedb_memory.patterns`` (ADR-0014). Pattern inference needs ``dream``: with
+    ``dream`` false nothing is registered.
     """
     config = _current_config(provider)
     if config.dream_fallback == "refuse":
@@ -1409,6 +1437,30 @@ def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None
 
     ctx.register_idle_task(
         IDLE_TASK_NAME,
+        _idle,
+        interval_hours=config.dream_interval_hours,
+        min_idle_hours=config.dream_min_idle_hours,
+    )
+    if config.dream_patterns and provider is not None:
+        _register_pattern_task(ctx, provider, config)
+
+
+def _register_pattern_task(ctx: Any, provider: Any, config: _config.RelateDBConfig) -> None:
+    """Register the second idle task, ``relatedb-dream-patterns``, only when pattern inference is on (ADR-0014)."""
+
+    def _idle(_run: Any) -> str:
+        current = _current_config(provider)
+        if not (current.dream and current.dream_patterns):
+            return "Pattern inference is off."
+        if provider.active_config() is None:
+            return "Pattern inference waits for the memory provider to be initialized."
+        from . import patterns
+
+        outcome = patterns.run_pattern_pass(ctx, provider)
+        return f"{outcome['outcome']}: {outcome['message']}"
+
+    ctx.register_idle_task(
+        PATTERN_IDLE_TASK_NAME,
         _idle,
         interval_hours=config.dream_interval_hours,
         min_idle_hours=config.dream_min_idle_hours,

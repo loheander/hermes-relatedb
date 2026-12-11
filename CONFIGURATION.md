@@ -33,6 +33,9 @@ memory:
     dream_min_idle_hours: 2
     dream_batch_size: 50
     dream_context_chars: 2000
+    dream_patterns: false
+    dream_pattern_min_episodes: 3
+    dream_pattern_share: 0.15
     # project: project-a        # no default: a session has no project
 ```
 
@@ -60,6 +63,9 @@ An invalid value raises an error that names the setting, instead of silently fal
 | [`dream_batch_size`](#dream_batch_size) | `50` | `RELATEDB_DREAM_BATCH_SIZE` | Dream Mode |
 | [`dream_fallback`](#dream_fallback) | `allow` | `RELATEDB_DREAM_FALLBACK` | Dream Mode |
 | [`dream_context_chars`](#dream_context_chars) | `2000` | `RELATEDB_DREAM_CONTEXT_CHARS` | Dream Mode |
+| [`dream_patterns`](#dream_patterns) | `false` | `RELATEDB_DREAM_PATTERNS` | Dream Mode |
+| [`dream_pattern_min_episodes`](#dream_pattern_min_episodes) | `3` | `RELATEDB_DREAM_PATTERN_MIN_EPISODES` | Dream Mode |
+| [`dream_pattern_share`](#dream_pattern_share) | `0.15` | `RELATEDB_DREAM_PATTERN_SHARE` | Dream Mode |
 | [`project`](#project) | none | `RELATEDB_PROJECT` | Dream Mode |
 
 ## Storage
@@ -216,3 +222,16 @@ The most characters (Unicode code points) of the maintained Dream context per sc
 
 The project scope of this profile's sessions. A short name without `/`. Dream Mode decisions are stored in `dream/<scope>/<topic>` and recalled only in their own project; a session with no project sees no project decision, and an approved personal preference (`USER.md`) in every scope. The scope comes only from explicit configuration: the `project=` argument a caller passes to `initialize`, otherwise this setting. Hermes' `agent_workspace` is never used. A decision the model proposes with no project is rejected (`scope_missing`) and recorded in the run history. Version 1 trusts the project the model names (strict provenance is tracked in #68). A command to move a decision between scopes is a follow-up (ADR-0013).
 
+### `dream_patterns`
+
+Pattern inference (ADR-0014), a separate opt-in from `dream`; it needs `dream` and is off by default because a pattern is the most speculative output of Dream Mode and costs one more model call per run. With `dream` and `dream_patterns` on, a second idle task, `relatedb-dream-patterns`, looks for tendencies that recur across several conversations, using the same model slot (`auxiliary.relatedb_consolidation`) and the same route rules as the other Dream passes. With it off no pattern task is registered, no pattern call is made, observation extraction continues, and recall shows no pattern.
+
+A pattern is a guess. Recall shows it only as `Inference (not confirmed, N sources): <text>`; it is never written to `USER.md`, never proposed, never in the system prompt, and an explicit statement that contradicts it retires it (it is closed, not deleted, and stays readable through `relatedb_as_of`). A project pattern (`pattern/<scope>/<topic>`) is recalled only in its own project; version 1 trusts the scope the model names (#68). A pattern whose text starts with an imperative verb or states a rule with "always" or "never" is rejected (`imperative_text`) and listed in the run's `rejected`.
+
+### `dream_pattern_min_episodes`
+
+The fewest distinct original source episodes that must support a pattern. A positive integer, default `3`. Several observations from one episode count once, and a summary episode that `SUMMARISES` other episodes counts as those episodes, never as another one. A pattern that falls below the minimum because its supporting observations were superseded is closed at the start of the next pass.
+
+### `dream_pattern_share`
+
+The largest share of `prefetch_top_k` that inferred patterns may fill in recall, a number from 0 to 1, default `0.15` (at least one when above 0). Patterns come after the other facts, so they cannot crowd out deliberate facts. `0` excludes them.

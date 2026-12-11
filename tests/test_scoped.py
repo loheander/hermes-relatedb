@@ -188,18 +188,27 @@ def test_common_case_is_one_search_and_heavy_rows_fetched_once(provider, monkeyp
     assert heavy == [5]
 
 
-def test_dedupe_pulls_a_canonical_fact_and_keeps_scope(provider):
-    emb = provider.embedder
+def _link_duplicate(provider, dup, canon):
+    provider.store.run(f"MATCH (d:Fact {{id:'{dup}'}}), (c:Fact {{id:'{canon}'}}) CREATE (d)-[:DUPLICATE_OF]->(c)")
+
+
+def test_dedupe_collapses_onto_a_canonical_fact_in_the_same_scope(provider):
     text = "Billing uses PostgreSQL 16"
     _decide(provider, "a", "db", text, fid="dup")
-    _decide(provider, None, "db", text, fid="canon")  # canonical lives outside scope "a"
-    provider.store.run("MATCH (d:Fact {id:'dup'}), (c:Fact {id:'canon'}) CREATE (d)-[:DUPLICATE_OF]->(c)")
-    vec = emb.embed_one(text)
-    for scope in ("a", "z"):
-        hits = provider.store.vector_recall(vec, k=8, scope=scope, dedupe=True)
-        assert all(visible_in_scope(h["slot"], scope) for h in hits)
-    # In scope "a" the duplicate collapses onto the canonical fact only when that fact is visible there.
-    assert {h["id"] for h in provider.store.vector_recall(vec, k=8, scope="a", dedupe=True)} <= {"dup", "canon"}
+    _decide(provider, "a", "db2", text, fid="canon")
+    _link_duplicate(provider, "dup", "canon")
+    hits = provider.store.vector_recall(provider.embedder.embed_one(text), k=8, scope="a", dedupe=True)
+    assert [(h["id"], h["seen"]) for h in hits] == [("canon", 2)]
+
+
+def test_dedupe_never_leaks_a_canonical_fact_from_another_scope(provider):
+    text = "Billing uses PostgreSQL 16"
+    _decide(provider, "a", "db", text, fid="dup")
+    _decide(provider, "b", "db", text, fid="canon")  # canonical lives in a scope hidden from "a"
+    _link_duplicate(provider, "dup", "canon")
+    vec = provider.embedder.embed_one(text)
+    assert provider.store.vector_recall(vec, k=8, scope="a", dedupe=True) == []
+    assert [h["id"] for h in provider.store.vector_recall(vec, k=8, scope="b", dedupe=True)] == ["canon"]
 
 
 def test_other_scope_patterns_beyond_the_pool_do_not_crowd_out_own_or_personal_patterns(provider):

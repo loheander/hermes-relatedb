@@ -285,7 +285,8 @@ def user_md_contains_both(world, first, second):
 
 @then(parsers.parse('the history of the billing decision on {day:d} March shows "{text}"'))
 def history_shows(world, day, text):
-    raw = _admin(world).handle_tool_call(
+    # relatedb_as_of applies the recall scope rule (#97): ask from the decision's own project.
+    raw = _provider(world, project="project-a", session="s-history").handle_tool_call(
         "relatedb_as_of", {"slot": f"dream/project-a/{SCOPED_TOPIC}", "on": _day_iso(day)}
     )
     assert text in json.loads(raw)["trueOn"]

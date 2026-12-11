@@ -21,7 +21,7 @@ from . import config as _config
 from .embedder import Embedder, get_embedder
 from .schema import CAPTURED_ORIGINS as _CAPTURED_ORIGINS
 from .schema import OBSERVATION_ORIGINS as _OBSERVATION_ORIGINS
-from .store import DECISION_SLOT_PREFIX, RelateStore
+from .store import DECISION_SLOT_PREFIX, PATTERN_SLOT_PREFIX, RelateStore, visible_in_scope
 
 _LOG = logging.getLogger(__name__)
 
@@ -209,7 +209,10 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "relatedb_as_of",
-            "description": "Audit bi-temporal state for a slot at timestamp 'on' (trueOn vs believedOn).",
+            "description": (
+                "Audit bi-temporal state for a slot at timestamp 'on' (trueOn vs believedOn). "
+                "Shows only slots visible in the session's project scope, as recall does."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -224,7 +227,10 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "relatedb_provenance",
-            "description": "Trace the supersession lineage and supporting episodes for a slot or fact_id.",
+            "description": (
+                "Trace the supersession lineage and supporting episodes for a slot or fact_id. "
+                "Shows only facts visible in the session's project scope, as recall does."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -238,7 +244,12 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "relatedb_cypher",
-            "description": "Execute a read-only Cypher query against the RelateDB memory graph.",
+            "description": (
+                "Execute a read-only Cypher query against the RelateDB memory graph. This is an "
+                "unscoped admin tool: it is not filtered by project scope and can read every "
+                "project's decisions and patterns. Use relatedb_recall, relatedb_as_of or "
+                "relatedb_provenance for scope-filtered reads."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -250,6 +261,19 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+_RESERVED_SLOT_PREFIXES = (DECISION_SLOT_PREFIX, PATTERN_SLOT_PREFIX)
+
+
+def _reserved_slot_error(slot: str) -> str | None:
+    """A rejection message when ``slot`` is under a prefix only Dream Mode may write (ADR-0019)."""
+    for prefix in _RESERVED_SLOT_PREFIXES:
+        if slot.strip().startswith(prefix):
+            return json.dumps(
+                {"error": f"The slot prefix '{prefix}' is reserved for Dream Mode; choose another slot."}
+            )
+    return None
 
 
 def _builtin_slot(target: str, entry_text: str) -> str:
@@ -847,6 +871,8 @@ class RelateDBMemoryProvider(_Base):
         if tool_name == "relatedb_remember":
             text = str(args["text"])
             slot = str(args["slot"])
+            if (rejected := _reserved_slot_error(slot)) is not None:
+                return rejected
             about = list(args.get("about") or [])
             valid_from = str(args.get("valid_from") or now)
             uid = uuid.uuid4().hex[:12]
@@ -882,6 +908,8 @@ class RelateDBMemoryProvider(_Base):
             slot = str(args["slot"])
             if not text.strip() or not slot.strip():
                 return json.dumps({"error": "'slot' and 'text' must not be empty"})
+            if (rejected := _reserved_slot_error(slot)) is not None:
+                return rejected
             uid = uuid.uuid4().hex[:12]
             ep_id = f"ep-corr-{uid}"
             fact_id = f"f-corr-{uid}"
@@ -907,6 +935,8 @@ class RelateDBMemoryProvider(_Base):
         if tool_name == "relatedb_forget":
             slot = args.get("slot")
             fact_id = args.get("fact_id")
+            if slot and (rejected := _reserved_slot_error(str(slot))) is not None:
+                return rejected
             if slot:
                 count = store.retract_slot(slot=str(slot), valid_to=now, closed_at=now)
                 return json.dumps({"status": "ok", "retracted": count, "slot": slot})
@@ -936,7 +966,7 @@ class RelateDBMemoryProvider(_Base):
         if tool_name == "relatedb_as_of":
             slot = str(args["slot"])
             on = str(args["on"])
-            rows = store.run(
+            rows = [] if not visible_in_scope(slot, self._scope) else store.run(
                 "MATCH (f:Fact {slot: $slot}) "
                 "RETURN f.id AS id, f.text AS text, f.validFrom AS validFrom, "
                 "f.validTo AS validTo, f.recordedAt AS recordedAt, f.closedAt AS closedAt "
@@ -993,6 +1023,7 @@ class RelateDBMemoryProvider(_Base):
             else:
                 return json.dumps({"error": "Either 'slot' or 'fact_id' is required"})
 
+            rows = [r for r in rows if visible_in_scope(r["slot"], self._scope)]
             lineage = [
                 {
                     "id": r["id"],

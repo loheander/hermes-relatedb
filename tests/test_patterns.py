@@ -410,9 +410,9 @@ def test_the_model_sees_observations_patterns_and_statements_only_when_it_may_re
     ids = _seed(provider, 3)
     provider.handle_tool_call("relatedb_remember", {"text": "Likes tea", "slot": "prefs/tea"})
     _pass(provider, ctx, [_p(ids)])
-    assert {i["type"] for i in ctx.llm.calls[0].input} == {"observation"}
+    assert {json.loads(i["text"])["type"] for i in ctx.llm.calls[0].input} == {"observation"}
     _pass(provider, ctx)
-    assert {i["type"] for i in ctx.llm.calls[1].input} == {"observation", "pattern", "statement"}
+    assert {json.loads(i["text"])["type"] for i in ctx.llm.calls[1].input} == {"observation", "pattern", "statement"}
 
 
 def test_a_malformed_answer_is_recorded_as_failed_and_writes_nothing(provider, ctx):

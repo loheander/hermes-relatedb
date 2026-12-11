@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dream Mode's idle tasks now run on Hermes v1.0.0 (#121). Hermes hands a memory provider a collector as `ctx` that forwards only `register_*` calls, so `ctx.llm` raised `AttributeError`; the plugin now takes `llm` from the real plugin context behind the collector (`ctx._plugin_context().llm`) when `ctx` has none. Hermes also accepts only `text` and `image` input blocks, so the consolidation, scoped, observation and pattern calls now send one `text` block per item holding the item as JSON (`id`, `type`, `text`, ...) instead of `episode`, `fact`, `observation`, `pattern` and `statement` blocks. The model's answer is parsed as before. New tests drive the three passes through a Hermes v1.0.0-style context. Not covered here: Hermes's per-plugin `plugins.entries.<plugin_id>.llm.*` gate on model and provider overrides.
+
 - `dream --rollback` now reverts typed observation runs (#113, ADR-0017): observations carry the `runId` of the DreamRun that derived them (`observation_write_op` and `record_observation` take `run_id`), and rollback closes them like any derived fact, so later pattern runs no longer read them. Observations stored before this change have no `runId`; rollback finds them through their `PROPOSED_BY` link to the observation run. A pattern already derived from a rolled-back observation stays open (rollback does not cascade, as in ADR-0014).
 
 ### Added

@@ -37,6 +37,7 @@ from typing import Any
 
 from . import config as _config
 from . import dream as _dream
+from . import llm_compat as _llm_compat
 from . import strict as _strict
 from .embedder import Embedder, format_vector
 from .schema import DELIBERATE_ORIGINS
@@ -468,7 +469,7 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
 
     kwargs: dict[str, Any] = dict(
         instructions=PATTERN_INSTRUCTIONS,
-        input=items,
+        input=_llm_compat.text_blocks(items),
         json_schema=PATTERN_SCHEMA,
         schema_name=PATTERN_SCHEMA_NAME,
         purpose="relatedb dream patterns",
@@ -480,7 +481,7 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
     scope: _strict.DreamScope | None = None
     try:
         with _strict.dream_scope(route) if strict else nullcontext(None) as scope:
-            answer = ctx.llm.complete_structured(**kwargs)
+            answer = _llm_compat.get_llm(ctx).complete_structured(**kwargs)
         provider_name = _dream._text_or(getattr(answer, "provider", None), route.provider)
         model_name = _dream._text_or(getattr(answer, "model", None), route.model)
         answered = {"provider": provider_name, "model": model_name}

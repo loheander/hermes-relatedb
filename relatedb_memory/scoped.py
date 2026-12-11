@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as _config
+from . import llm_compat as _llm_compat
 from . import dream as _dream
 from . import heldback as _heldback
 from . import strict as _strict
@@ -415,7 +416,7 @@ def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) ->
 
     kwargs: dict[str, Any] = dict(
         instructions=SCOPED_INSTRUCTIONS,
-        input=[{"id": row["id"], "text": row["text"]} for row in batch],
+        input=_llm_compat.text_blocks({"id": row["id"], "text": row["text"]} for row in batch),
         json_schema=SCOPED_SCHEMA,
         schema_name=SCOPED_SCHEMA_NAME,
         purpose="relatedb dream scoped decisions",
@@ -427,7 +428,7 @@ def run_scoped_pass(ctx: Any, provider: Any, *, timeout: float | None = None) ->
     scope: _strict.DreamScope | None = None
     try:
         with _strict.dream_scope(route) if strict else nullcontext(None) as scope:
-            answer = ctx.llm.complete_structured(**kwargs)
+            answer = _llm_compat.get_llm(ctx).complete_structured(**kwargs)
         provider_name = _dream._text_or(getattr(answer, "provider", None), route.provider)
         model_name = _dream._text_or(getattr(answer, "model", None), route.model)
         answered = {"provider": provider_name, "model": model_name}

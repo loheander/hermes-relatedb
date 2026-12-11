@@ -67,6 +67,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as _config
+from . import llm_compat as _llm_compat
 from . import strict as _strict
 from .embedder import Embedder, format_vector, get_embedder
 from .route import HOW_TO_SET, RouteUnavailable, SlotRoute, resolve_route
@@ -838,7 +839,7 @@ def derive_observations(
         ]
         kwargs: dict[str, Any] = dict(
             instructions=OBSERVATION_INSTRUCTIONS,
-            input=items,
+            input=_llm_compat.text_blocks(items),
             json_schema=OBSERVATION_SCHEMA,
             schema_name=OBSERVATION_SCHEMA_NAME,
             purpose="relatedb dream observations",
@@ -850,7 +851,7 @@ def derive_observations(
         answered: dict[str, Any] = {}
         try:
             with _strict.dream_scope(route) if strict and route is not None else nullcontext(None) as scope:
-                result = ctx.llm.complete_structured(**kwargs)
+                result = _llm_compat.get_llm(ctx).complete_structured(**kwargs)
             provider = _text_or(getattr(result, "provider", None), route.provider if route else "")
             model = _text_or(getattr(result, "model", None), route.model if route else "")
             if provider or model:
@@ -1065,7 +1066,7 @@ def _call_model(ctx: Any, batch: Sequence[Mapping[str, Any]], *, timeout: float 
     """One logical model call through the consolidation slot, with ``retries`` extra attempts on transient errors."""
     kwargs: dict[str, Any] = dict(
         instructions=INSTRUCTIONS,
-        input=[{"id": row["id"], "text": row["text"]} for row in batch],
+        input=_llm_compat.text_blocks({"id": row["id"], "text": row["text"]} for row in batch),
         json_schema=PROPOSAL_SCHEMA,
         schema_name=SCHEMA_NAME,
         purpose="relatedb dream consolidation",
@@ -1075,7 +1076,7 @@ def _call_model(ctx: Any, batch: Sequence[Mapping[str, Any]], *, timeout: float 
         kwargs["timeout"] = timeout
     for attempt in range(retries + 1):
         try:
-            return ctx.llm.complete_structured(**kwargs)
+            return _llm_compat.get_llm(ctx).complete_structured(**kwargs)
         except Exception as exc:
             if attempt >= retries or not is_transient(exc):
                 raise

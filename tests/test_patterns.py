@@ -263,7 +263,13 @@ def _ep(provider):
 
 def test_a_pattern_never_takes_the_slot_of_a_statement(provider, ctx):
     ids = _seed(provider, 3)
-    provider.handle_tool_call("relatedb_remember", {"text": "a statement", "slot": "pattern/answer-order"})
+    # relatedb_remember rejects the reserved pattern/ prefix (#97), so seed the statement through the store.
+    provider.store.record_episode(episode_id="ep-stmt", session="s", kind="tool_call", at="2026-03-01T10:00:00Z", text="s")
+    provider.store.record_fact(
+        fact_id="f-stmt", text="a statement", slot="pattern/answer-order", valid_from="2026-03-01T10:00:00Z",
+        recorded_at="2026-03-01T10:00:00Z", episode_id="ep-stmt",
+        embedding=provider.embedder.embed_one("a statement"), origin="remember",
+    )
     out = _pass(provider, ctx, [_p(ids)])
     assert [r["reason"] for r in out["rejected"]] == [patterns.SLOT_NOT_PATTERN]
     assert provider.dream_patterns(include_closed=True) == []

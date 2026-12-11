@@ -251,7 +251,12 @@ def test_episodes_are_processed_once_and_decision_is_stamped_from_the_episode(pr
 
 def test_decision_over_an_explicit_correction_is_rejected(provider, ctx):
     _episode(provider, 1)
-    provider.handle_tool_call("relatedb_correct", {"slot": "dream/a/db", "text": "Billing uses Oracle"})
+    # relatedb_correct rejects the reserved dream/ prefix (#97), so seed the correction through the store.
+    provider.store.record_episode(episode_id="ep-corr", session="s", kind="tool_call", at=T0, text="c")
+    provider.store.record_fact(
+        fact_id="f-corr", text="Billing uses Oracle", slot="dream/a/db", valid_from=T0, recorded_at=T0,
+        episode_id="ep-corr", embedding=provider.embedder.embed_one("Billing uses Oracle"), origin="correction",
+    )
     _episode(provider, 2, at="2026-03-09T10:00:00Z")
     ctx.llm.script({"observations": [{"scope": "a", "kind": "decision", "topic": "db", "text": "Use PG"}]})
     out = scoped.run_scoped_pass(ctx, provider)
@@ -475,3 +480,70 @@ def test_rereading_a_grown_batch_after_a_rollback_leaves_the_rolled_back_fact_cl
         scoped.run_scoped_pass(ctx, provider)
         assert provider.store.run(_OPEN_DB) == []
         assert provider.store.run(_ALL_DB) == [{"c": 2}]
+
+
+# -- scope visibility of the audit tools and reserved slots (#97, ADR-0019) --
+
+
+def _scoped_session(tmp_path, project):
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), project=project)
+    return p
+
+
+def _call(p, name, **args):
+    import json
+
+    return json.loads(p.handle_tool_call(name, args))
+
+
+def test_as_of_and_provenance_hide_other_scopes(tmp_path):
+    p = _scoped_session(tmp_path, None)
+    _decide(p, "a", "db", "use postgres")
+    slot = decision_slot("a", "db")
+    assert _call(p, "relatedb_as_of", slot=slot, on="2030-01-01T00:00:00Z")["timeline"] == []
+    assert _call(p, "relatedb_provenance", slot=slot)["lineage"] == []
+    assert _call(p, "relatedb_provenance", fact_id="f-use postgres")["lineage"] == []
+    p.shutdown()
+    for project, expected in (("a", 1), ("b", 0)):
+        q = _scoped_session(tmp_path, project)
+        assert len(_call(q, "relatedb_as_of", slot=slot, on="2030-01-01T00:00:00Z")["timeline"]) == expected
+        assert len(_call(q, "relatedb_provenance", slot=slot)["lineage"]) == expected
+        q.shutdown()
+
+
+def test_as_of_and_provenance_hide_scoped_patterns_but_not_unscoped_facts(provider):
+    emb = provider.embedder
+    provider.store.record_episode(episode_id="e", session="s", kind="message", at=T0, text="t")
+    for fid, slot in (("f-p", "pattern/a/style"), ("f-u", "prefs/editor")):
+        provider.store.record_fact(
+            fact_id=fid, text=fid, slot=slot, valid_from=T0, recorded_at=T0, episode_id="e",
+            embedding=emb.embed_one(fid), origin="dream" if fid == "f-p" else "remember",
+        )
+    assert _call(provider, "relatedb_as_of", slot="pattern/a/style", on="2030-01-01T00:00:00Z")["timeline"] == []
+    assert _call(provider, "relatedb_provenance", slot="pattern/a/style")["lineage"] == []
+    assert len(_call(provider, "relatedb_as_of", slot="prefs/editor", on="2030-01-01T00:00:00Z")["timeline"]) == 1
+    assert len(_call(provider, "relatedb_provenance", slot="prefs/editor")["lineage"]) == 1
+
+
+def test_cypher_is_documented_as_an_unscoped_admin_tool(provider):
+    desc = next(t for t in provider.get_tool_schemas() if t["function"]["name"] == "relatedb_cypher")
+    assert "unscoped admin tool" in desc["function"]["description"]
+
+
+@pytest.mark.parametrize("slot", ["pattern/style", "pattern/a/style", "dream/a/db"])
+def test_reserved_slots_are_rejected_for_user_writes(provider, slot):
+    for name, args in (
+        ("relatedb_remember", {"text": "x", "slot": slot}),
+        ("relatedb_correct", {"text": "x", "slot": slot}),
+        ("relatedb_forget", {"slot": slot}),
+    ):
+        out = _call(provider, name, **args)
+        assert "reserved" in out["error"], name
+    assert provider.store.run("MATCH (f:Fact) RETURN count(f) AS n")[0]["n"] == 0
+    provider.on_memory_write("add", slot, "x")
+    assert provider.store.run("MATCH (f:Fact) RETURN count(f) AS n")[0]["n"] == 0
+
+
+def test_ordinary_slots_still_writable(provider):
+    assert _call(provider, "relatedb_remember", text="x", slot="prefs/editor")["status"] == "ok"

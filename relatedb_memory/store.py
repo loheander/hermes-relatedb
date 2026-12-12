@@ -195,6 +195,9 @@ class RelateStore:
 
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_size)
         self._state_lock = threading.Lock()
+        # Ordering gate between one open transaction and every other caller (see ``transaction``).
+        self._txn_cv = threading.Condition()
+        self._txn_owner: int | None = None
         self._closed = False
         self._ready: Future[None] = Future()
         self._thread = _spawn_worker(
@@ -293,15 +296,24 @@ class RelateStore:
     def _enqueue(self, fn: Callable[[Any], Any], *, timeout: float | None = None) -> Any:
         call_timeout = self._call_timeout if timeout is None else timeout
         future: Future[Any] = Future()
-        with self._state_lock:
-            if self._closed:
-                raise StoreClosedError("RelateStore is closed")
-            try:
-                self._queue.put(_WorkItem(fn=fn, future=future), timeout=self._enqueue_timeout)
-            except queue.Full as exc:
-                raise StoreQueueFullError(
-                    f"Store worker queue is full (maxsize={self._queue.maxsize})"
-                ) from exc
+        me = threading.get_ident()
+        with self._txn_cv:
+            # A write from a thread that did not open the open transaction waits for it to end, so it
+            # is never committed with it nor rolled back with it. The put happens under the gate so a
+            # transaction cannot begin between the check and the enqueue.
+            if not self._txn_cv.wait_for(lambda: self._txn_owner in (None, me), timeout=call_timeout):
+                raise StoreTimeoutError(
+                    f"Store write waited {call_timeout}s for another thread's open transaction to end"
+                )
+            with self._state_lock:
+                if self._closed:
+                    raise StoreClosedError("RelateStore is closed")
+                try:
+                    self._queue.put(_WorkItem(fn=fn, future=future), timeout=self._enqueue_timeout)
+                except queue.Full as exc:
+                    raise StoreQueueFullError(
+                        f"Store worker queue is full (maxsize={self._queue.maxsize})"
+                    ) from exc
 
         try:
             return future.result(timeout=call_timeout)
@@ -316,8 +328,10 @@ class RelateStore:
         The block commits when it ends and rolls back when it raises, including a
         ``BaseException`` such as a killed process. Nothing inside it is visible to
         another reader before the commit, and a connection closed without a commit
-        discards it. The store has one writer, so the block must be the only caller
-        submitting work while it is open.
+        discards it. The block owns the store while it is open: a write from any other
+        thread waits until the block ends and then runs on its own, so it is never
+        committed with, or rolled back with, the block. A write that waits longer than
+        the call timeout raises ``StoreTimeoutError``. Transactions do not nest.
         """
 
         def _begin(conn: Any) -> None:
@@ -335,17 +349,31 @@ class RelateStore:
             finally:
                 conn.autocommit = True
 
-        self._enqueue(_begin)
+        me = threading.get_ident()
+        with self._txn_cv:
+            if self._txn_owner == me:
+                raise RuntimeError("RelateStore transactions do not nest")
+            if not self._txn_cv.wait_for(lambda: self._txn_owner is None, timeout=self._call_timeout):
+                raise StoreTimeoutError(
+                    f"Store transaction waited {self._call_timeout}s for another transaction to end"
+                )
+            self._txn_owner = me
         try:
-            yield
-        except BaseException:
+            self._enqueue(_begin)
             try:
-                self._enqueue(_rollback)
-            except Exception:
-                pass  # the connection is gone; closing it discards the open transaction
-            raise
-        else:
-            self._enqueue(_commit)
+                yield
+            except BaseException:
+                try:
+                    self._enqueue(_rollback)
+                except Exception:
+                    pass  # the connection is gone; closing it discards the open transaction
+                raise
+            else:
+                self._enqueue(_commit)
+        finally:
+            with self._txn_cv:
+                self._txn_owner = None
+                self._txn_cv.notify_all()
 
     def publish(self, op: Callable[[Any], Any]) -> Any:
         """Run ``op`` as one atomic write: it commits when ``op`` returns and rolls back when it raises."""

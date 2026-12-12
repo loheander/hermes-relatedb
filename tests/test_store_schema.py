@@ -144,3 +144,79 @@ def test_spawn_helpers_start_unstarted_hermes_context_thread():
         t_bg = prov_mod._spawn_bg(ran_bg.set, "test-bg")
         assert ran_bg.wait(timeout=2.0)
         t_bg.join(timeout=2.0)
+
+
+def _txn_store(tmp_path: Path) -> RelateStore:
+    config = cfg.resolve_config(tmp_path, env_get={}.get)
+    return RelateStore.open(config, embedding_dim=4)
+
+
+def _concurrent_episode_during_txn(store: RelateStore, *, fail: bool) -> list[str]:
+    inside = threading.Event()
+    done: list[str] = []
+
+    def other() -> None:
+        inside.wait()
+        store.record_episode(
+            episode_id="ep-user", session="s", kind="message", at="2026-01-01T00:00:00Z", text="user turn"
+        )
+        done.append("written")
+
+    thread = threading.Thread(target=other)
+    thread.start()
+    try:
+        with store.transaction():
+            store.submit(lambda c: c.execute("CREATE (:Probe {id: 'dream'})"))
+            inside.set()
+            time.sleep(0.3)
+            if fail:
+                raise RuntimeError("dream publish failed")
+    except RuntimeError:
+        pass
+    thread.join(timeout=10)
+    assert done == ["written"]
+    return [r["id"] for r in store.run("MATCH (e:Episode {id:'ep-user'}) RETURN e.id AS id")]
+
+
+def test_concurrent_write_survives_a_rolled_back_transaction(tmp_path: Path):
+    with _txn_store(tmp_path) as store:
+        assert _concurrent_episode_during_txn(store, fail=True) == ["ep-user"]
+        assert store.run("MATCH (p:Probe) RETURN p.id AS id") == []
+
+
+def test_concurrent_write_is_not_part_of_a_committed_transaction(tmp_path: Path):
+    with _txn_store(tmp_path) as store:
+        assert _concurrent_episode_during_txn(store, fail=False) == ["ep-user"]
+        assert [r["id"] for r in store.run("MATCH (p:Probe) RETURN p.id AS id")] == ["dream"]
+
+
+def test_foreign_write_waiting_on_a_transaction_times_out_visibly(tmp_path: Path):
+    from relatedb_memory.store import StoreTimeoutError
+
+    config = cfg.resolve_config(tmp_path, env_get={}.get)
+    with RelateStore.open(config, embedding_dim=4, call_timeout=0.3) as store:
+        errors: list[BaseException] = []
+        started = threading.Event()
+
+        def other() -> None:
+            started.wait()
+            try:
+                store.run("RETURN 1 AS x")
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=other)
+        thread.start()
+        with store.transaction():
+            started.set()
+            thread.join(timeout=5)
+        assert len(errors) == 1 and isinstance(errors[0], StoreTimeoutError)
+
+
+def test_nested_transaction_is_rejected_and_releases_the_store(tmp_path: Path):
+    with _txn_store(tmp_path) as store:
+        with pytest.raises(RuntimeError, match="do not nest"):
+            with store.transaction():
+                with store.transaction():
+                    pass
+        assert store.run("RETURN 1 AS x") == [{"x": 1}]

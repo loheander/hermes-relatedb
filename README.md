@@ -363,7 +363,7 @@ uv run python tools/migrate_embeddings.py --db-path ~/.hermes/memory --dry-run
 uv run python tools/migrate_embeddings.py --db-path ~/.hermes/memory
 ```
 
-A captured fact (`turn`, `pre_compress`) is embedded from exactly the text it shows (ADR-0020). Stores written by older versions embedded the user and assistant text together; re-embed only the captured facts, with the index unchanged:
+A captured fact (`turn`, `pre_compress`) is embedded from exactly the text it shows (ADR-0021). Stores written by older versions embedded the user and assistant text together; re-embed only the captured facts, with the index unchanged:
 
 ```sh
 uv run python tools/migrate_embeddings.py --db-path ~/.hermes/memory --captured-only --dry-run

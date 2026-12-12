@@ -806,7 +806,7 @@ class RelateDBMemoryProvider(_Base):
                 )
                 if self._is_repeat_capture(store, active_session, shown):
                     return  # the episode stays as provenance; an exact repeat adds no second fact
-                # ADR-0020: the vector embeds exactly the text the fact shows, the user's words
+                # ADR-0021: the vector embeds exactly the text the fact shows, the user's words
                 # (the assistant's only when the user said nothing); the reply stays in the episode.
                 self._record_captured(
                     store,
@@ -849,7 +849,7 @@ class RelateDBMemoryProvider(_Base):
         episode_id: str,
         origin: str,
     ) -> list[str]:
-        """Record ``text`` as captured facts whose vector embeds exactly the fact text (ADR-0020).
+        """Record ``text`` as captured facts whose vector embeds exactly the fact text (ADR-0021).
 
         Text longer than the embedding window is split into chunks (``chunk_text``); each chunk is
         a fact of the same episode, so no text is silently cut. The first keeps ``base_id`` and

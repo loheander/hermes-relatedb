@@ -1,4 +1,4 @@
-"""Captured facts embed exactly the text they show; long text is chunked (#133, ADR-0020)."""
+"""Captured facts embed exactly the text they show; long text is chunked (#133, ADR-0021)."""
 
 from __future__ import annotations
 

@@ -24,7 +24,7 @@ _EMBEDDER_CACHE: dict[str, FastEmbedEmbedder] = {}
 
 #: Longest text, in characters, embedded as one vector. ``bge-small-en-v1.5`` reads at most 512 tokens
 #: and silently drops the rest; 1200 characters stay under that even at about 2.5 characters per token
-#: (code, URLs, non-English text), so no captured text is cut (ADR-0020).
+#: (code, URLs, non-English text), so no captured text is cut (ADR-0021).
 MAX_EMBED_CHARS = 1200
 
 _BREAKS = ("\n\n", "\n", ". ", "? ", "! ", " ")

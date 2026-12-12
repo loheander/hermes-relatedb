@@ -1,4 +1,4 @@
-# ADR-0020: Captured facts embed the text they show
+# ADR-0021: Captured facts embed the text they show
 
 - Status: Accepted
 - Date: 2026-12-12

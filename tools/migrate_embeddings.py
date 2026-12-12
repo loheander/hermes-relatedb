@@ -153,7 +153,7 @@ def migrate_store(
 
 @dataclass(frozen=True)
 class CapturedReembedResult:
-    """Summary of re-embedding captured facts so each vector matches its shown text (ADR-0020)."""
+    """Summary of re-embedding captured facts so each vector matches its shown text (ADR-0021)."""
 
     db_path: Path
     captured_count: int
@@ -257,7 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--captured-only",
         action="store_true",
-        help="Only re-embed captured (turn, pre_compress) facts from their shown text; keeps the index (ADR-0020).",
+        help="Only re-embed captured (turn, pre_compress) facts from their shown text; keeps the index (ADR-0021).",
     )
     return parser
 

@@ -903,6 +903,17 @@ class RelateDBMemoryProvider(_Base):
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         return list(_TOOL_SCHEMAS)
 
+    #: Agent tool name -> the method that handles it; ``handle_tool_call`` dispatches by this table.
+    _TOOL_HANDLERS: dict[str, str] = {
+        "relatedb_remember": "_tool_remember",
+        "relatedb_correct": "_tool_correct",
+        "relatedb_forget": "_tool_forget",
+        "relatedb_recall": "_tool_recall",
+        "relatedb_as_of": "_tool_as_of",
+        "relatedb_provenance": "_tool_provenance",
+        "relatedb_cypher": "_tool_cypher",
+    }
+
     def handle_tool_call(
         self,
         tool_name: str,
@@ -911,199 +922,202 @@ class RelateDBMemoryProvider(_Base):
     ) -> str:
         args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments)
         store = self._ensure_store()
-        embedder = self._embedder
         now = _utc_now_iso()
-        active_session = self._session_id or "default"
+        handler = getattr(self, self._TOOL_HANDLERS.get(tool_name, ""), None)
+        if handler is None:
+            return json.dumps({"error": f"Unknown tool: {tool_name}"})
+        return handler(store, args, now)
 
-        if tool_name == "relatedb_remember":
-            text = str(args["text"])
-            slot = str(args["slot"])
-            if (rejected := _reserved_slot_error(slot)) is not None:
-                return rejected
-            about = list(args.get("about") or [])
-            valid_from = str(args.get("valid_from") or now)
-            uid = uuid.uuid4().hex[:12]
-            ep_id = f"ep-tool-{uid}"
-            fact_id = f"f-tool-{uid}"
-            store.record_episode(
-                episode_id=ep_id,
-                session=active_session,
-                kind="tool_call",
-                at=now,
-                text=text,
-                mentions=about,
-                project=self._scope,
-            )
-            vec = embedder.embed_one(text) if embedder is not None else None
-            store.record_fact(
-                fact_id=fact_id,
-                text=text,
-                slot=slot,
-                valid_from=valid_from,
-                recorded_at=now,
-                episode_id=ep_id,
-                about=about,
-                embedding=vec,
-                origin="remember",
-            )
-            if vec is not None:
-                self._flag_duplicates(store, fact_id)
-            return json.dumps({"status": "ok", "fact_id": fact_id, "slot": slot})
+    def _tool_remember(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
+        embedder = self._embedder
+        text = str(args["text"])
+        slot = str(args["slot"])
+        if (rejected := _reserved_slot_error(slot)) is not None:
+            return rejected
+        about = list(args.get("about") or [])
+        valid_from = str(args.get("valid_from") or now)
+        uid = uuid.uuid4().hex[:12]
+        ep_id = f"ep-tool-{uid}"
+        fact_id = f"f-tool-{uid}"
+        store.record_episode(
+            episode_id=ep_id,
+            session=self._session_id or "default",
+            kind="tool_call",
+            at=now,
+            text=text,
+            mentions=about,
+            project=self._scope,
+        )
+        vec = embedder.embed_one(text) if embedder is not None else None
+        store.record_fact(
+            fact_id=fact_id,
+            text=text,
+            slot=slot,
+            valid_from=valid_from,
+            recorded_at=now,
+            episode_id=ep_id,
+            about=about,
+            embedding=vec,
+            origin="remember",
+        )
+        if vec is not None:
+            self._flag_duplicates(store, fact_id)
+        return json.dumps({"status": "ok", "fact_id": fact_id, "slot": slot})
 
-        if tool_name == "relatedb_correct":
-            text = str(args["text"])
-            slot = str(args["slot"])
-            if not text.strip() or not slot.strip():
-                return json.dumps({"error": "'slot' and 'text' must not be empty"})
-            if (rejected := _reserved_slot_error(slot)) is not None:
-                return rejected
-            uid = uuid.uuid4().hex[:12]
-            ep_id = f"ep-corr-{uid}"
-            fact_id = f"f-corr-{uid}"
-            store.record_episode(
-                episode_id=ep_id, session=active_session, kind="tool_call", at=now, text=f"Correction of {slot}: {text}",
-                project=self._scope,
-            )
-            vec = embedder.embed_one(text) if embedder is not None else None
-            store.record_fact(
-                fact_id=fact_id,
-                text=text,
-                slot=slot,
-                valid_from=now,
-                recorded_at=now,
-                episode_id=ep_id,
-                embedding=vec,
-                origin="correction",
-            )
-            if vec is not None:
-                self._flag_duplicates(store, fact_id)
-            return json.dumps({"status": "ok", "fact_id": fact_id, "slot": slot})
+    def _tool_correct(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
+        embedder = self._embedder
+        text = str(args["text"])
+        slot = str(args["slot"])
+        if not text.strip() or not slot.strip():
+            return json.dumps({"error": "'slot' and 'text' must not be empty"})
+        if (rejected := _reserved_slot_error(slot)) is not None:
+            return rejected
+        uid = uuid.uuid4().hex[:12]
+        ep_id = f"ep-corr-{uid}"
+        fact_id = f"f-corr-{uid}"
+        store.record_episode(
+            episode_id=ep_id, session=self._session_id or "default", kind="tool_call", at=now, text=f"Correction of {slot}: {text}",
+            project=self._scope,
+        )
+        vec = embedder.embed_one(text) if embedder is not None else None
+        store.record_fact(
+            fact_id=fact_id,
+            text=text,
+            slot=slot,
+            valid_from=now,
+            recorded_at=now,
+            episode_id=ep_id,
+            embedding=vec,
+            origin="correction",
+        )
+        if vec is not None:
+            self._flag_duplicates(store, fact_id)
+        return json.dumps({"status": "ok", "fact_id": fact_id, "slot": slot})
 
-        if tool_name == "relatedb_forget":
-            slot = args.get("slot")
-            fact_id = args.get("fact_id")
-            if slot and (rejected := _reserved_slot_error(str(slot))) is not None:
-                return rejected
-            if slot:
-                count = store.retract_slot(slot=str(slot), valid_to=now, closed_at=now)
-                return json.dumps({"status": "ok", "retracted": count, "slot": slot})
-            if fact_id:
-                count = store.close_fact(fact_id=str(fact_id), valid_to=now, closed_at=now)
-                return json.dumps({"status": "ok", "retracted": count})
+    def _tool_forget(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
+        slot = args.get("slot")
+        fact_id = args.get("fact_id")
+        if slot and (rejected := _reserved_slot_error(str(slot))) is not None:
+            return rejected
+        if slot:
+            count = store.retract_slot(slot=str(slot), valid_to=now, closed_at=now)
+            return json.dumps({"status": "ok", "retracted": count, "slot": slot})
+        if fact_id:
+            count = store.close_fact(fact_id=str(fact_id), valid_to=now, closed_at=now)
+            return json.dumps({"status": "ok", "retracted": count})
+        return json.dumps({"error": "Either 'slot' or 'fact_id' is required"})
+
+    def _tool_recall(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
+        embedder = self._embedder
+        query = str(args["query"])
+        k = int(args.get("k") or (self._config.prefetch_top_k if self._config else 8))
+        if embedder is None:
+            return json.dumps({"results": []})
+        vec = getattr(embedder, "embed_query", embedder.embed_one)(query)
+        hits = store.vector_recall(
+            vec,
+            k=k,
+            captured_share=self._config.captured_share if self._config else _config.DEFAULT_CAPTURED_SHARE,
+            dedupe=self._config.dedupe if self._config else _config.DEFAULT_DEDUPE,
+            observation_share=(
+                self._config.observation_share if self._config else _config.DEFAULT_OBSERVATION_SHARE
+            ),
+            pattern_share=self._pattern_share(),
+        )
+        return json.dumps({"results": hits}, default=str)
+
+    def _tool_as_of(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
+        slot = str(args["slot"])
+        on = str(args["on"])
+        rows = [] if not visible_in_scope(slot, self._scope) else store.run(
+            "MATCH (f:Fact {slot: $slot}) "
+            "RETURN f.id AS id, f.text AS text, f.validFrom AS validFrom, "
+            "f.validTo AS validTo, f.recordedAt AS recordedAt, f.closedAt AS closedAt "
+            "ORDER BY f.recordedAt ASC",
+            slot=slot,
+        )
+        true_on = [
+            r["text"]
+            for r in rows
+            if r["validFrom"] <= on and (r["validTo"] is None or on < r["validTo"])
+        ]
+        believed_on = [
+            r["text"]
+            for r in rows
+            if r["recordedAt"] <= on and (r["closedAt"] is None or on < r["closedAt"])
+        ]
+        return json.dumps(
+            {
+                "slot": slot,
+                "on": on,
+                "trueOn": true_on,
+                "believedOn": believed_on,
+                "timeline": rows,
+            },
+            default=str,
+        )
+
+    def _tool_provenance(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
+        slot = args.get("slot")
+        fact_id = args.get("fact_id")
+        if slot:
+            rows = store.run(
+                "MATCH (f:Fact {slot: $slot})-[:FROM]->(ep:Episode) "
+                "RETURN f.id AS id, f.text AS text, f.slot AS slot, "
+                "f.validFrom AS validFrom, f.validTo AS validTo, "
+                "f.recordedAt AS recordedAt, f.closedAt AS closedAt, "
+                "ep.id AS ep_id, ep.kind AS ep_kind, ep.session AS ep_session, "
+                "ep.at AS ep_at, ep.text AS ep_text, "
+                "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.id } AS supersedes "
+                "ORDER BY f.recordedAt DESC",
+                slot=str(slot),
+            )
+        elif fact_id:
+            rows = store.run(
+                "MATCH (f:Fact {id: $fid})-[:FROM]->(ep:Episode) "
+                "RETURN f.id AS id, f.text AS text, f.slot AS slot, "
+                "f.validFrom AS validFrom, f.validTo AS validTo, "
+                "f.recordedAt AS recordedAt, f.closedAt AS closedAt, "
+                "ep.id AS ep_id, ep.kind AS ep_kind, ep.session AS ep_session, "
+                "ep.at AS ep_at, ep.text AS ep_text, "
+                "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.id } AS supersedes",
+                fid=str(fact_id),
+            )
+        else:
             return json.dumps({"error": "Either 'slot' or 'fact_id' is required"})
 
-        if tool_name == "relatedb_recall":
-            query = str(args["query"])
-            k = int(args.get("k") or (self._config.prefetch_top_k if self._config else 8))
-            if embedder is None:
-                return json.dumps({"results": []})
-            vec = getattr(embedder, "embed_query", embedder.embed_one)(query)
-            hits = store.vector_recall(
-                vec,
-                k=k,
-                captured_share=self._config.captured_share if self._config else _config.DEFAULT_CAPTURED_SHARE,
-                dedupe=self._config.dedupe if self._config else _config.DEFAULT_DEDUPE,
-                observation_share=(
-                    self._config.observation_share if self._config else _config.DEFAULT_OBSERVATION_SHARE
-                ),
-                pattern_share=self._pattern_share(),
-            )
-            return json.dumps({"results": hits}, default=str)
-
-        if tool_name == "relatedb_as_of":
-            slot = str(args["slot"])
-            on = str(args["on"])
-            rows = [] if not visible_in_scope(slot, self._scope) else store.run(
-                "MATCH (f:Fact {slot: $slot}) "
-                "RETURN f.id AS id, f.text AS text, f.validFrom AS validFrom, "
-                "f.validTo AS validTo, f.recordedAt AS recordedAt, f.closedAt AS closedAt "
-                "ORDER BY f.recordedAt ASC",
-                slot=slot,
-            )
-            true_on = [
-                r["text"]
-                for r in rows
-                if r["validFrom"] <= on and (r["validTo"] is None or on < r["validTo"])
-            ]
-            believed_on = [
-                r["text"]
-                for r in rows
-                if r["recordedAt"] <= on and (r["closedAt"] is None or on < r["closedAt"])
-            ]
-            return json.dumps(
-                {
-                    "slot": slot,
-                    "on": on,
-                    "trueOn": true_on,
-                    "believedOn": believed_on,
-                    "timeline": rows,
+        rows = [r for r in rows if visible_in_scope(r["slot"], self._scope)]
+        lineage = [
+            {
+                "id": r["id"],
+                "text": r["text"],
+                "slot": r["slot"],
+                "validFrom": r["validFrom"],
+                "validTo": r["validTo"],
+                "recordedAt": r["recordedAt"],
+                "closedAt": r["closedAt"],
+                "supersedes": r["supersedes"],
+                "episode": {
+                    "id": r["ep_id"],
+                    "kind": r["ep_kind"],
+                    "session": r["ep_session"],
+                    "at": r["ep_at"],
+                    "text": r["ep_text"],
                 },
-                default=str,
-            )
+            }
+            for r in rows
+        ]
+        return json.dumps({"lineage": lineage}, default=str)
 
-        if tool_name == "relatedb_provenance":
-            slot = args.get("slot")
-            fact_id = args.get("fact_id")
-            if slot:
-                rows = store.run(
-                    "MATCH (f:Fact {slot: $slot})-[:FROM]->(ep:Episode) "
-                    "RETURN f.id AS id, f.text AS text, f.slot AS slot, "
-                    "f.validFrom AS validFrom, f.validTo AS validTo, "
-                    "f.recordedAt AS recordedAt, f.closedAt AS closedAt, "
-                    "ep.id AS ep_id, ep.kind AS ep_kind, ep.session AS ep_session, "
-                    "ep.at AS ep_at, ep.text AS ep_text, "
-                    "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.id } AS supersedes "
-                    "ORDER BY f.recordedAt DESC",
-                    slot=str(slot),
-                )
-            elif fact_id:
-                rows = store.run(
-                    "MATCH (f:Fact {id: $fid})-[:FROM]->(ep:Episode) "
-                    "RETURN f.id AS id, f.text AS text, f.slot AS slot, "
-                    "f.validFrom AS validFrom, f.validTo AS validTo, "
-                    "f.recordedAt AS recordedAt, f.closedAt AS closedAt, "
-                    "ep.id AS ep_id, ep.kind AS ep_kind, ep.session AS ep_session, "
-                    "ep.at AS ep_at, ep.text AS ep_text, "
-                    "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.id } AS supersedes",
-                    fid=str(fact_id),
-                )
-            else:
-                return json.dumps({"error": "Either 'slot' or 'fact_id' is required"})
-
-            rows = [r for r in rows if visible_in_scope(r["slot"], self._scope)]
-            lineage = [
-                {
-                    "id": r["id"],
-                    "text": r["text"],
-                    "slot": r["slot"],
-                    "validFrom": r["validFrom"],
-                    "validTo": r["validTo"],
-                    "recordedAt": r["recordedAt"],
-                    "closedAt": r["closedAt"],
-                    "supersedes": r["supersedes"],
-                    "episode": {
-                        "id": r["ep_id"],
-                        "kind": r["ep_kind"],
-                        "session": r["ep_session"],
-                        "at": r["ep_at"],
-                        "text": r["ep_text"],
-                    },
-                }
-                for r in rows
-            ]
-            return json.dumps({"lineage": lineage}, default=str)
-
-        if tool_name == "relatedb_cypher":
-            query = str(args["query"])
-            params = args.get("params") or {}
-            try:
-                _validate_read_only_cypher(query)
-                rows = store.run(query, **params)
-            except Exception as exc:
-                return json.dumps({"error": str(exc)})
-            return json.dumps({"rows": rows}, default=str)
-
-        return json.dumps({"error": f"Unknown tool: {tool_name}"})
+    def _tool_cypher(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
+        query = str(args["query"])
+        params = args.get("params") or {}
+        try:
+            _validate_read_only_cypher(query)
+            rows = store.run(query, **params)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)})
+        return json.dumps({"rows": rows}, default=str)
 
     # -- setup / dashboard configuration --
 

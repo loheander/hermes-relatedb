@@ -347,6 +347,11 @@ class RelateStore:
         else:
             self._enqueue(_commit)
 
+    def publish(self, op: Callable[[Any], Any]) -> Any:
+        """Run ``op`` as one atomic write: it commits when ``op`` returns and rolls back when it raises."""
+        with self.transaction():
+            return self.submit(op)
+
     def run(self, cypher: str, /, **params: Any) -> list[dict[str, Any]]:
         """Execute a Cypher statement on the worker thread and return row dicts."""
         bound = params or None
@@ -1058,8 +1063,21 @@ class RelateStore:
         if not visible:
             return []
         scores = {r["id"]: r["score"] for r in visible}
-        rows = self.run(
-            "MATCH (f:Fact) WHERE f.id IN $ids "
+        rows = self._recall_rows(list(scores), open_only=False)
+        order = {fid: i for i, fid in enumerate(scores)}
+        out = [{**r, "score": scores[r["id"]]} for r in rows]
+        out.sort(key=lambda r: order[r["id"]])
+        return out
+
+    def _recall_rows(self, ids: Sequence[str], *, open_only: bool = True) -> list[dict[str, Any]]:
+        """The one recall row query: a fact with its episode, entities, replaced text and open conflicts.
+
+        ``open_only`` keeps facts with ``closedAt IS NULL``. Every row carries ``canon``, the open
+        canonical facts it duplicates.
+        """
+        closed = "AND f.closedAt IS NULL " if open_only else ""
+        return self.run(
+            "MATCH (f:Fact) WHERE f.id IN $ids " + closed +
             "MATCH (f)-[:FROM]->(ep:Episode) "
             "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
             "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
@@ -1068,25 +1086,11 @@ class RelateStore:
             "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
             "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts, "
             "COLLECT { MATCH (f)-[:DUPLICATE_OF]->(c:Fact) WHERE c.closedAt IS NULL RETURN c.id } AS canon",
-            ids=list(scores),
+            ids=list(ids),
         )
-        order = {fid: i for i, fid in enumerate(scores)}
-        out = [{**r, "score": scores[r["id"]]} for r in rows]
-        out.sort(key=lambda r: order[r["id"]])
-        return out
 
     def _open_fact_rows(self, ids: Sequence[str]) -> list[dict[str, Any]]:
-        return self.run(
-            "MATCH (f:Fact) WHERE f.id IN $ids AND f.closedAt IS NULL "
-            "MATCH (f)-[:FROM]->(ep:Episode) "
-            "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
-            "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
-            "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
-            "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
-            "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
-            "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts",
-            ids=sorted(set(ids)),
-        )
+        return self._recall_rows(sorted(set(ids)))
 
     def _with_conflict_partners(self, hits: list[dict[str, Any]], dedupe: bool) -> list[dict[str, Any]]:
         """Show both sides of an unresolved conflict (ADR-0012).
@@ -1191,17 +1195,7 @@ class RelateStore:
                 if cid not in by_id:
                     wanted[cid] = max(wanted.get(cid, r["score"]), r["score"])
         if wanted:
-            for r in self.run(
-                "MATCH (f:Fact) WHERE f.id IN $ids AND f.closedAt IS NULL "
-                "MATCH (f)-[:FROM]->(ep:Episode) "
-                "RETURN f.id AS id, f.text AS text, f.slot AS slot, f.origin AS origin, "
-                "f.kind AS kind, f.speaker AS speaker, f.support AS support, "
-                "COLLECT { MATCH (f)-[:ABOUT]->(e:Entity) RETURN e.key ORDER BY e.key } AS about, "
-                "ep.id AS ep_id, ep.kind AS ep_kind, ep.text AS ep_text, "
-                "COLLECT { MATCH (f)-[:SUPERSEDES]->(old:Fact) RETURN old.text } AS replaced, "
-                "COLLECT { MATCH (f)-[:CONFLICTS_WITH]-(o:Fact) WHERE o.closedAt IS NULL RETURN o.id ORDER BY o.id } AS conflicts",
-                ids=sorted(wanted),
-            ):
+            for r in self._recall_rows(sorted(wanted)):
                 by_id.setdefault(r["id"], {**r, "score": wanted[r["id"]], "canon": []})
         survivors: dict[str, dict[str, Any]] = {}
         for r in rows:

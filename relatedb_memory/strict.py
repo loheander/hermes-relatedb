@@ -357,7 +357,7 @@ def verify(route: SlotRoute, provider: str, model: str, attempts: Sequence[Attem
     when the route names one. Absence of attempts is not proof: Hermes fires the
     observer only for relayed calls and not in safe-worker mode.
     """
-    from .dream import same_route  # dream imports this module
+    from .passes import same_route
 
     found: list[str] = []
     if provider and model and not same_route(route.provider, route.model, provider, model):

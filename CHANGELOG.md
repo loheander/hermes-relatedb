@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Refactor, no behaviour change (#130): the Dream passes (manual lifecycle, scoped, observations, patterns; maintenance combines two of them) run through one shared pipeline in the new `relatedb_memory.passes` (`PassRun`: route check, model call with the strict scope and the answering provider and model, failure record, `DreamRun` record). Each pass supplies only its batch selection, instructions and schema, validation and write plan. The helpers `scoped`, `patterns`, `maintenance` and `heldback` took from `dream` as private names are public in `passes` (`now`, `rows`, `record_run`, `run_props`, `write_run_op`, `slot_changed_since`, `text_or`, `stable_id`, `pass_route`, `same_route`, `strict_refusal`), and no module imports an underscore-prefixed name of another. Every pass publishes through one atomic `RelateStore.publish`. `handle_tool_call` dispatches by name to one handler per tool, and the recall row query is defined once in `store.py`. `dream` still exports `same_route`, `pass_route` and `is_transient`.
+
 ## [1.4.0] - 2026-12-11
 
 ### Changed

@@ -210,7 +210,7 @@ def test_strict_run_refuses_with_no_guarantee_when_a_plugin_wins_for_429(hermes)
 
     hermes.register_hook(strict.CLASSIFICATION_HOOK, _competing_hook(429))
     hermes.register_hook(strict.CLASSIFICATION_HOOK, strict.classification_guard)
-    reason, message = dream._strict_refusal(_route())
+    reason, message = dream.strict_refusal(_route())
     assert reason == "no_guarantee"
     assert "429" in message
 

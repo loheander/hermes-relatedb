@@ -31,15 +31,22 @@ _WHOLE = (
     ),
 )
 
+_LABEL = (
+    r"(\b[\w.-]*(?:password|passwd|pwd|passphrase|secret|api[_-]?key|apikey|access[_-]?key|auth[_-]?token|token"
+    r"|secret[_-]?key|private[_-]?key|credentials?)[\"']?\s*(?:[:=]|\bis\b)\s*"
+)
+
 # Patterns that keep a leading label and mask the value after it.
 _LABELLED = (
-    # Authorization: Bearer <token>
-    re.compile(r"(?i)(\bbearer\s+)(?!\[MASKED\])[A-Za-z0-9._~+/=-]{8,}"),
-    # password = x, api_key: "x", secret=x, token: x, "password": "x", "my password is x"
-    re.compile(
-        r"(?i)(\b[\w.-]*(?:password|passwd|pwd|passphrase|secret|api[_-]?key|apikey|access[_-]?key|auth[_-]?token|token)"
-        r"[\"']?\s*(?:[:=]|\bis\b)\s*[\"']?)(?!\[MASKED\])[^\s\"',;]{3,}"
-    ),
+    # Authorization: Bearer <token>, Basic <base64>, Token <token>
+    re.compile(r"(?i)(\b(?:bearer|basic)\s+)(?!\[MASKED\])[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)(\bauthorization\s*[:=]\s*[\"']?token\s+)(?!\[MASKED\])[A-Za-z0-9._~+/=-]{8,}"),
+    # password: "a quoted value, with spaces"
+    re.compile(r"(?i)" + _LABEL + r"[\"'])(?!\[MASKED\])[^\"'\r\n]{1,200}"),
+    # password = x, api_key: x, secret=x, token: x, "my password is x"
+    re.compile(r"(?i)" + _LABEL + r"[\"']?)(?!\[MASKED\])[^\s\"';]{3,}"),
+    # Credentials in a URL: scheme://user:password@host
+    re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s/:@\"']+:)(?!\[MASKED\])[^\s/@\"']+(?=@)"),
 )
 
 

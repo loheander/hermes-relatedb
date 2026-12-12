@@ -59,11 +59,22 @@ def test_every_dream_pass_instruction_says_the_input_is_data():
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7\nabc\n-----END RSA PRIVATE KEY-----\nafter",
             "MIIEpAIBAAKCAQEA7",
         ),
+        ("dsn postgres://admin:Sup3rS3cret@db.host:5432/x", "Sup3rS3cret"),
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
+        ("Authorization: Token abcdefghijk", "abcdefghijk"),
+        ('password: "my secret phrase" and more', "secret phrase"),
+        ("SECRET_KEY=django-insecure-abc123", "django-insecure-abc123"),
+        ("password=abc,def123", "def123"),
     ],
 )
 def test_common_secret_formats_are_masked(text, secret):
     masked, n = redact.mask_secrets(text)
     assert secret not in masked and redact.MASK in masked and n >= 1
+
+
+def test_plain_urls_and_words_with_secret_like_names_are_kept():
+    for text in ("see https://example.com/a:b and tokenizer: bert-base", "passwords: none"):
+        assert redact.mask_secrets(text) == (text, 0)
 
 
 def test_unterminated_private_key_is_masked_to_the_end():

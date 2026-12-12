@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `relatedb_recall` applies the session's project scope (#136, ADR-0013, ADR-0014), as the automatic recall before each turn does. In a project session it now returns that project's decisions and scoped patterns, and never another project's; an unscoped session still sees no decision.
+- A write from another thread no longer joins a store transaction it did not open (#131). While `RelateStore.transaction()` (Dream publish, `dream --rollback`, held-back approval) is open, writes from other threads wait and then run on their own, so a rollback cannot discard a write whose caller was told it succeeded. A write that waits longer than the call timeout raises `StoreTimeoutError`. Transactions do not nest.
 
 ### Changed
 

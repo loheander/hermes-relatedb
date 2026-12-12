@@ -130,6 +130,25 @@ def test_recall_tool_applies_the_session_scope_like_prefetch(tmp_path):
         p.shutdown()
 
 
+def test_recall_tool_returns_the_same_hits_as_prefetch_and_stamps_decisions(tmp_path):
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), project="a")
+    try:
+        _decide(p, "a", "db", "Billing uses PostgreSQL 16")
+        _decide(p, "a", "queue", "Jobs run on Redis streams")
+        _decide(p, "b", "db", "Billing uses MySQL")
+        query = "Billing uses PostgreSQL 16"
+        assert p.store.run("MATCH (f:Fact) WHERE f.lastRecalledAt IS NOT NULL RETURN f.id AS id") == []
+        tool_texts = _tool_texts(p, query)
+        stamped = {r["id"] for r in p.store.run("MATCH (f:Fact) WHERE f.lastRecalledAt IS NOT NULL RETURN f.id AS id")}
+        assert stamped, "the tool stamps the decisions it recalls, as prefetch does"
+        prefetched = p.prefetch(query)
+        assert tool_texts and all(t in prefetched for t in tool_texts)
+        assert "MySQL" not in prefetched and "MySQL" not in tool_texts
+    finally:
+        p.shutdown()
+
+
 def test_recall_tool_in_an_unscoped_session_sees_no_decision(provider):
     _decide(provider, "a", "db", "Billing uses PostgreSQL 16")
     assert _tool_texts(provider, "Billing uses PostgreSQL 16") == set()

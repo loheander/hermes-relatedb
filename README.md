@@ -212,11 +212,13 @@ The agent also gets these tools, and the bundled `relatedb-memory` skill teaches
 | --- | --- |
 | `relatedb_remember(text, slot, about?, valid_from?)` | Store a fact. Supersedes the open fact in the same slot. |
 | `relatedb_correct(slot, text)` | Record an explicit user correction. It replaces the open fact of the slot at once, the old version is kept, and Dream Mode can never overwrite it. |
-| `relatedb_recall(query, k?)` | Semantic search over current facts. |
+| `relatedb_recall(query, k?)` | Semantic search over current facts. `k` is at most 50. |
 | `relatedb_forget(slot? \| fact_id?)` | Close a fact. Its history is kept. |
 | `relatedb_as_of(slot, on)` | What was true, and what was believed, on a given date. |
 | `relatedb_provenance(slot? \| fact_id?)` | Source episodes and supersession chain for a fact. |
 | `relatedb_cypher(query, params?)` | Read-only Cypher over the whole graph. |
+
+`valid_from` and `on` take a date or an ISO-8601 time with an offset, and are stored and compared in UTC (a date means midnight UTC). A tool answers a missing or invalid argument with a JSON `error` that names it; none raises.
 
 ### Inspecting memory yourself
 

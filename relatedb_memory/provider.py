@@ -123,6 +123,9 @@ def _validate_read_only_cypher(query: str) -> None:
         raise ValueError(f"Mutating Cypher keyword {match.group(0).upper()!r} is not allowed in read-only mode")
 
 
+#: Upper bound for ``relatedb_recall``'s ``k``; a larger request is clamped to it (#137).
+MAX_RECALL_K = 50
+
 _TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -150,7 +153,10 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "items": {"type": "string"},
                         "description": "Optional entity keys (e.g. note_id, citation_key, project_slug).",
                     },
-                    "valid_from": {"type": "string", "description": "Optional ISO-8601 valid-from timestamp."},
+                    "valid_from": {"type": "string", "description": (
+                            "Optional ISO-8601 date or timestamp (an offset is allowed) from which the fact is true; "
+                            "stored as UTC, a date means midnight UTC, an invalid value is refused."
+                        ),},
                 },
                 "required": ["text", "slot"],
             },
@@ -199,7 +205,13 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Natural language query."},
-                    "k": {"type": "integer", "description": "Maximum number of results.", "default": 8},
+                    "k": {
+                        "type": "integer",
+                        "description": f"Maximum number of results, at most {MAX_RECALL_K} (larger values are capped).",
+                        "default": 8,
+                        "minimum": 1,
+                        "maximum": MAX_RECALL_K,
+                    },
                 },
                 "required": ["query"],
             },
@@ -217,7 +229,10 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "slot": {"type": "string", "description": "Slot to inspect."},
-                    "on": {"type": "string", "description": "ISO-8601 timestamp to query."},
+                    "on": {"type": "string", "description": (
+                            "ISO-8601 date or timestamp to query (an offset is allowed); compared as UTC, "
+                            "a date means midnight UTC."
+                        ),},
                 },
                 "required": ["slot", "on"],
             },
@@ -274,6 +289,55 @@ def _reserved_slot_error(slot: str) -> str | None:
                 {"error": f"The slot prefix '{prefix}' is reserved for Dream Mode; choose another slot."}
             )
     return None
+
+
+class _ToolArgError(ValueError):
+    """A tool argument is missing or invalid; the message names it and goes back to the agent as JSON."""
+
+
+def _tool_error(message: str) -> str:
+    return json.dumps({"error": message})
+
+
+def _require_str(args: dict[str, Any], name: str) -> str:
+    """The required string argument ``name``; raises ``_ToolArgError`` when missing, not a string or blank."""
+    value = args.get(name)
+    if value is None:
+        raise _ToolArgError(f"Missing required argument '{name}'")
+    if not isinstance(value, str):
+        raise _ToolArgError(f"Argument '{name}' must be a string")
+    if not value.strip():
+        raise _ToolArgError(f"Argument '{name}' must not be empty")
+    return value
+
+
+def _optional_str(args: dict[str, Any], name: str) -> str | None:
+    """The optional string argument ``name`` (None or empty counts as absent)."""
+    value = args.get(name)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise _ToolArgError(f"Argument '{name}' must be a string")
+    return value
+
+
+def _normalize_timestamp(value: Any, name: str) -> str:
+    """Parse a date or ISO-8601 timestamp and return it as UTC ``YYYY-MM-DDTHH:MM:SSZ`` (#137).
+
+    A date-only value means midnight UTC and a timestamp without an offset is read as UTC. The
+    result is the format the store writes, so stored and queried times compare correctly as text.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise _ToolArgError(f"Argument '{name}' must be an ISO-8601 date or timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise _ToolArgError(
+            f"Argument '{name}' is not a valid ISO-8601 date or timestamp: {value!r}"
+        ) from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _builtin_slot(target: str, entry_text: str) -> str:
@@ -492,6 +556,7 @@ class RelateDBMemoryProvider(_Base):
                     scope=scope,
                 )
             except Exception:
+                _LOG.warning("relatedb: background prefetch failed", exc_info=True)
                 return
             with self._prefetch_lock:
                 self._prefetch_cache = (query, hits)
@@ -674,26 +739,29 @@ class RelateDBMemoryProvider(_Base):
         scope = self._scope
 
         def _worker() -> None:
-            _ = store.active_slots()
-            store.record_episode(
-                episode_id=f"ep-{uid}",
-                session=active_session,
-                kind="message",
-                at=now,
-                text=combined,
-                project=scope,
-            )
-            store.record_fact(
-                fact_id=f"f-{uid}",
-                text=user_content.strip() or assistant_content.strip(),
-                slot=f"turn/{active_session}/{uid}",
-                valid_from=now,
-                recorded_at=now,
-                episode_id=f"ep-{uid}",
-                embedding=embedder.embed_one(combined),
-                origin="turn",
-            )
-            self._flag_duplicates(store, f"f-{uid}")
+            try:
+                _ = store.active_slots()
+                store.record_episode(
+                    episode_id=f"ep-{uid}",
+                    session=active_session,
+                    kind="message",
+                    at=now,
+                    text=combined,
+                    project=scope,
+                )
+                store.record_fact(
+                    fact_id=f"f-{uid}",
+                    text=user_content.strip() or assistant_content.strip(),
+                    slot=f"turn/{active_session}/{uid}",
+                    valid_from=now,
+                    recorded_at=now,
+                    episode_id=f"ep-{uid}",
+                    embedding=embedder.embed_one(combined),
+                    origin="turn",
+                )
+                self._flag_duplicates(store, f"f-{uid}")
+            except Exception:
+                _LOG.warning("relatedb: capturing turn %s failed", uid, exc_info=True)
 
         thread = _spawn_bg(_worker, name="relatedb-sync-turn")
         with self._sync_lock:
@@ -735,7 +803,8 @@ class RelateDBMemoryProvider(_Base):
             return
         normalized_action = action.strip().lower()
         if normalized_action not in {"add", "replace", "patch", "remove"}:
-            raise ValueError(f"Unsupported memory_write action: {action!r}")
+            _LOG.warning("relatedb: on_memory_write ignores unsupported action %r", action)
+            return
         raw_target = target
         target = (target or "").strip().lower()
         if target not in _BUILTIN_TARGETS:
@@ -920,22 +989,37 @@ class RelateDBMemoryProvider(_Base):
         arguments: dict[str, Any] | str,
         **kwargs: Any,
     ) -> str:
-        args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments)
-        store = self._ensure_store()
-        now = _utc_now_iso()
+        """Run one agent tool and return its JSON answer; bad input or a failure is a JSON error, never a raise."""
         handler = getattr(self, self._TOOL_HANDLERS.get(tool_name, ""), None)
         if handler is None:
-            return json.dumps({"error": f"Unknown tool: {tool_name}"})
-        return handler(store, args, now)
+            return _tool_error(f"Unknown tool: {tool_name}")
+        try:
+            args = json.loads(arguments) if isinstance(arguments, str) else arguments
+        except ValueError:
+            return _tool_error("Tool arguments are not valid JSON")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return _tool_error("Tool arguments must be a JSON object")
+        try:
+            return handler(self._ensure_store(), args, _utc_now_iso())
+        except _ToolArgError as exc:
+            return _tool_error(str(exc))
+        except Exception as exc:
+            _LOG.warning("relatedb: tool %s failed", tool_name, exc_info=True)
+            return _tool_error(f"{tool_name} failed: {exc}")
 
     def _tool_remember(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
         embedder = self._embedder
-        text = str(args["text"])
-        slot = str(args["slot"])
+        text = _require_str(args, "text")
+        slot = _require_str(args, "slot")
         if (rejected := _reserved_slot_error(slot)) is not None:
             return rejected
-        about = list(args.get("about") or [])
-        valid_from = str(args.get("valid_from") or now)
+        about = args.get("about") or []
+        if not isinstance(about, list) or not all(isinstance(a, str) for a in about):
+            raise _ToolArgError("Argument 'about' must be a list of strings")
+        raw_valid_from = _optional_str(args, "valid_from")
+        valid_from = _normalize_timestamp(raw_valid_from, "valid_from") if raw_valid_from else now
         uid = uuid.uuid4().hex[:12]
         ep_id = f"ep-tool-{uid}"
         fact_id = f"f-tool-{uid}"
@@ -966,10 +1050,8 @@ class RelateDBMemoryProvider(_Base):
 
     def _tool_correct(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
         embedder = self._embedder
-        text = str(args["text"])
-        slot = str(args["slot"])
-        if not text.strip() or not slot.strip():
-            return json.dumps({"error": "'slot' and 'text' must not be empty"})
+        text = _require_str(args, "text")
+        slot = _require_str(args, "slot")
         if (rejected := _reserved_slot_error(slot)) is not None:
             return rejected
         uid = uuid.uuid4().hex[:12]
@@ -995,8 +1077,8 @@ class RelateDBMemoryProvider(_Base):
         return json.dumps({"status": "ok", "fact_id": fact_id, "slot": slot})
 
     def _tool_forget(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
-        slot = args.get("slot")
-        fact_id = args.get("fact_id")
+        slot = _optional_str(args, "slot")
+        fact_id = _optional_str(args, "fact_id")
         if slot and (rejected := _reserved_slot_error(str(slot))) is not None:
             return rejected
         if slot:
@@ -1009,8 +1091,15 @@ class RelateDBMemoryProvider(_Base):
 
     def _tool_recall(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
         embedder = self._embedder
-        query = str(args["query"])
-        k = int(args.get("k") or (self._config.prefetch_top_k if self._config else 8))
+        query = _require_str(args, "query")
+        raw_k = args.get("k")
+        if raw_k is None:
+            k = self._config.prefetch_top_k if self._config else 8
+        elif isinstance(raw_k, bool) or not isinstance(raw_k, int) or raw_k < 1:
+            raise _ToolArgError("Argument 'k' must be a positive integer")
+        else:
+            k = raw_k
+        k = min(k, MAX_RECALL_K)
         if embedder is None:
             return json.dumps({"results": []})
         vec = getattr(embedder, "embed_query", embedder.embed_one)(query)
@@ -1029,8 +1118,10 @@ class RelateDBMemoryProvider(_Base):
         return json.dumps({"results": hits}, default=str)
 
     def _tool_as_of(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
-        slot = str(args["slot"])
-        on = str(args["on"])
+        slot = _require_str(args, "slot")
+        if args.get("on") is None:
+            raise _ToolArgError("Missing required argument 'on'")
+        on = _normalize_timestamp(args["on"], "on")
         rows = [] if not visible_in_scope(slot, self._scope) else store.run(
             "MATCH (f:Fact {slot: $slot}) "
             "RETURN f.id AS id, f.text AS text, f.validFrom AS validFrom, "
@@ -1060,8 +1151,8 @@ class RelateDBMemoryProvider(_Base):
         )
 
     def _tool_provenance(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
-        slot = args.get("slot")
-        fact_id = args.get("fact_id")
+        slot = _optional_str(args, "slot")
+        fact_id = _optional_str(args, "fact_id")
         if slot:
             rows = store.run(
                 "MATCH (f:Fact {slot: $slot})-[:FROM]->(ep:Episode) "
@@ -1112,8 +1203,10 @@ class RelateDBMemoryProvider(_Base):
         return json.dumps({"lineage": lineage}, default=str)
 
     def _tool_cypher(self, store: RelateStore, args: dict[str, Any], now: str) -> str:
-        query = str(args["query"])
+        query = _require_str(args, "query")
         params = args.get("params") or {}
+        if not isinstance(params, dict):
+            raise _ToolArgError("Argument 'params' must be an object")
         try:
             _validate_read_only_cypher(query)
             rows = store.run(query, **params)

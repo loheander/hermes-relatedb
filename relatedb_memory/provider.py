@@ -1023,7 +1023,9 @@ class RelateDBMemoryProvider(_Base):
                 self._config.observation_share if self._config else _config.DEFAULT_OBSERVATION_SHARE
             ),
             pattern_share=self._pattern_share(),
+            scope=self._scope,
         )
+        self._mark_recalled(store, hits)
         return json.dumps({"results": hits}, default=str)
 
     def _tool_as_of(self, store: RelateStore, args: dict[str, Any], now: str) -> str:

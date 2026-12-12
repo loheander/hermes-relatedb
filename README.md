@@ -259,11 +259,15 @@ Then restart the gateway (`hermes gateway restart`). The scoped task `relatedb-d
 
 ```sh
 hermes relatedb-memory dream --status     # model route, last run, pending episodes; reads only, no model call
-hermes relatedb-memory dream --dry-run    # one model call (it can cost money); records a DreamRun, applies nothing
-hermes plugins idle-tasks relatedb-memory # the two idle tasks: last run, status, next due
+hermes relatedb-memory dream --dry-run    # rehearses relatedb-dream (the scoped task): one model call (it can cost money), records a dry-run DreamRun, writes nothing else
+hermes relatedb-memory dream --task maintenance --dry-run  # rehearses relatedb-dream-maintenance (observations, then corrections)
+hermes relatedb-memory dream --task patterns --dry-run     # rehearses relatedb-dream-patterns (needs dream_patterns: true)
+hermes plugins idle-tasks relatedb-memory # the idle tasks: last run, status, next due
 ```
 
-To rehearse the scheduled tasks without touching your memory, set `RELATEDB_DREAM_DRY_RUN=1` in the environment of the Hermes process. They then call the model and record a dry-run `DreamRun`, but write no fact, observation, proposal or checkpoint. To rehearse on a copy of the store, point `RELATEDB_DB_PATH` at the copy. Copy it with the same `relate-db` version that Hermes runs: relate-db 1.6 upgrades a store in place, and older versions cannot read it afterwards.
+`dream` with no `--task` runs the scoped task `relatedb-dream`. Each `--task` (`scoped`, `maintenance`, `patterns`) runs the same code as the idle task of that name, with or without `--dry-run`, so a dry run rehearses what runs on schedule. Drop `--dry-run` to run the task for real, once. `--task lifecycle` runs the older ADR-0009 proposals pass directly.
+
+To rehearse the scheduled tasks without touching your memory, set `RELATEDB_DREAM_DRY_RUN=1` in the environment of the Hermes process. They then call the model and record a dry-run `DreamRun`, but write no fact, observation, pattern, proposal or checkpoint. This covers the pattern task too. To rehearse on a copy of the store, point `RELATEDB_DB_PATH` at the copy. Copy it with the same `relate-db` version that Hermes runs: relate-db 1.6 upgrades a store in place, and older versions cannot read it afterwards.
 
 **Check and undo a run.** `hermes relatedb-memory dream --status` shows the latest run and the model that answered. `hermes relatedb-memory dream --rollback <run-id>` closes the facts that run derived and keeps the history. Held-back decisions (strict provenance) and `USER.md` proposals are listed by `provider.dream_proposals()`; nothing reaches `USER.md` until you approve it.
 

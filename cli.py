@@ -287,6 +287,8 @@ def _cmd_dream(args: argparse.Namespace) -> int:
         embedder = getattr(provider, "_embedder", None)
     if args.dry_run:
         print("Dry run: this calls the model once and can incur charges; nothing is applied and the checkpoint does not move.")
+    if args.task != LIFECYCLE_TASK:
+        return _run_scheduled_task(args, ctx, provider, embedder)
     result = dream.run_dream(
         ctx, mode="manual", dry_run=args.dry_run, embedder=embedder, db_path=args.path,
         limit=args.limit, timeout=args.timeout, retries=args.retries,
@@ -297,6 +299,50 @@ def _cmd_dream(args: argparse.Namespace) -> int:
         print(line, file=out)
     print(json.dumps(result.summary()), file=out)
     return result.exit_code
+
+
+#: ``dream --task lifecycle`` runs the older ADR-0009 pass directly; the scheduled tasks are ``dream.TASKS``.
+LIFECYCLE_TASK = "lifecycle"
+
+
+def _run_scheduled_task(args: argparse.Namespace, ctx: Any, provider: Any, embedder: Any) -> int:
+    """``dream --task <name>``: run the scheduled task through ``dream.run_task``, the code the idle task runs (#134)."""
+    import dataclasses
+
+    from relatedb_memory import dream
+    from relatedb_memory.provider import RelateDBMemoryProvider
+
+    owned = provider is None
+    if owned:
+        provider = RelateDBMemoryProvider()
+        provider.initialize("relatedb-cli", hermes_home=dream.hermes_home(), embedder=embedder)
+    config = provider.active_config()
+    if config is None:
+        print("The memory provider is not initialized; run this inside the Hermes environment.", file=sys.stderr)
+        return 1
+    off = dream.task_off_message(args.task, config)
+    if off is not None:
+        print(f"{off} The task {dream.TASK_IDLE_NAMES[args.task]} is not enabled in this profile.", file=sys.stderr)
+        return 1
+    changes: dict[str, Any] = {}
+    if args.limit is not None:
+        changes["dream_batch_size"] = args.limit
+    if owned and args.path:
+        changes["db_path"] = _resolve_store_path(args.path)
+    if changes:
+        provider._config = dataclasses.replace(config, **changes)  # one run only; never saved
+    try:
+        outcome = dream.run_task(args.task, ctx, provider, dry_run=bool(args.dry_run), timeout=args.timeout)
+    finally:
+        if owned:
+            provider.shutdown()
+        elif changes:
+            provider._config = config
+    ok = outcome.get("outcome") not in ("failed", "refused")
+    out = sys.stdout if ok else sys.stderr
+    print(f"{args.task}: {outcome.get('outcome')}: {outcome.get('message')}", file=out)
+    print(json.dumps({"task": args.task, "dry_run": bool(args.dry_run), **outcome}, default=str), file=out)
+    return 0 if ok else 1
 
 
 def _rollback_dream(args: argparse.Namespace) -> int:
@@ -403,9 +449,23 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     _register_dream(subparser)
 
 
+def _dream_tasks() -> tuple[str, ...]:
+    from relatedb_memory import dream
+
+    return dream.TASKS
+
+
 def _register_dream(subparser: Any) -> None:
-    p_dream = subparser.add_parser("dream", help="Run Dream Mode once, or inspect it")
-    p_dream.add_argument("--dry-run", action="store_true", help="Call the model and record the run, but apply nothing")
+    p_dream = subparser.add_parser("dream", help="Run a scheduled Dream task once, or inspect Dream Mode")
+    p_dream.add_argument(
+        "--task", choices=(*_dream_tasks(), LIFECYCLE_TASK), default=_dream_tasks()[0],
+        help="The scheduled task to run: scoped (relatedb-dream, the default), maintenance "
+        "(relatedb-dream-maintenance) or patterns (relatedb-dream-patterns); lifecycle runs the older ADR-0009 pass",
+    )
+    p_dream.add_argument(
+        "--dry-run", action="store_true",
+        help="Run the chosen task's real code, call the model and record a dry-run DreamRun, but write nothing else",
+    )
     p_dream.add_argument(
         "--status", action="store_true",
         help="Print the model route, the last run, pending episodes and checkpoint; reads only, calls no model",

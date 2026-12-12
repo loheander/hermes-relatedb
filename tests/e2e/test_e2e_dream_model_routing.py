@@ -136,7 +136,7 @@ def _refusal_output(world) -> str:
 def _run_cli(world, capsys, *argv):
     import cli
 
-    world.exit_code = cli.main(["dream", "--path", str(world.store_dir), *argv], ctx=world.ctx)
+    world.exit_code = cli.main(["dream", "--task", "lifecycle", "--path", str(world.store_dir), *argv], ctx=world.ctx)
     captured = capsys.readouterr()
     world.stdout, world.stderr = captured.out, captured.err
 

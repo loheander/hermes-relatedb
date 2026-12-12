@@ -408,8 +408,14 @@ def _model_input(store: RelateStore, limit: int) -> list[dict[str, Any]]:
     return items
 
 
-def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -> dict[str, Any]:
+def run_pattern_pass(
+    ctx: Any, provider: Any, *, timeout: float | None = None, dry_run: bool = False
+) -> dict[str, Any]:
     """One pattern pass through ``provider``'s store; never raises for an expected failure.
+
+    With ``dry_run`` the model is called and one ``(:DreamRun)`` with ``dryRun`` true is recorded, but no
+    pattern is written, closed or updated and no support is refreshed; ``applied`` reports what would
+    happen (``would_create``, ``would_update``, ``would_close``) (#134).
 
     Returns ``{"outcome", "run_id", "applied", "rejected", "message"}`` with outcome ``completed``,
     ``skipped``, ``failed`` or ``refused``.
@@ -422,15 +428,18 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
     refreshed: list[dict[str, Any]] = []
     revision = store.revision()
     route, refusal = _passes.pass_route(ctx, strict)
-    run = _passes.PassRun(store, mode=PATTERN_RUN_MODE, route=route, revision=revision, label="pattern pass")
+    run = _passes.PassRun(
+        store, mode=PATTERN_RUN_MODE, dry_run=dry_run, route=route, revision=revision, label="pattern pass"
+    )
     run_id = run.run_id
 
     def result(outcome: str, message: str, **extra: Any) -> dict[str, Any]:
         return {"outcome": outcome, "run_id": run_id, "applied": list(refreshed), "rejected": run.rejected, "message": message, **extra}
 
     try:
-        refreshed = run.applied = _refresh_support(store, config.dream_pattern_min_episodes, started)
-        run.extra["revision"] = revision = store.revision()
+        if not dry_run:  # the refresh writes; a dry run leaves support as it is
+            refreshed = run.applied = _refresh_support(store, config.dream_pattern_min_episodes, started)
+            run.extra["revision"] = revision = store.revision()
     except Exception as exc:  # the refresh is one transaction: a failure leaves the store as it was
         message, _ = run.fail_exception(exc)
         return result("failed", message)
@@ -456,12 +465,16 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
             store, props_for=run.props_for, revision=revision, patterns=patterns, retirements=retirements,
             rejected=run.rejected, answered=run.answered, every=run.every, refreshed=refreshed, embedder=embedder,
             min_episodes=config.dream_pattern_min_episodes, strict_provenance=config.dream_strict_provenance,
+            dry_run=dry_run,
         )
     except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
         message, reason = run.fail_exception(exc)
         return result("failed", message, **({"reason": reason} if reason else {}))
-    done = f"Looked at {len(items)} items."
-    return {"outcome": "completed", "run_id": run_id, "applied": applied, "rejected": rejected, "message": done}
+    done = f"Dry run: looked at {len(items)} items, wrote nothing." if dry_run else f"Looked at {len(items)} items."
+    return {
+        "outcome": "completed", "run_id": run_id, "applied": applied, "rejected": rejected, "message": done,
+        "dry_run": dry_run,
+    }
 
 
 def _assess_retirement(
@@ -508,8 +521,12 @@ def _publish(
     embedder: Embedder,
     min_episodes: int,
     strict_provenance: bool = False,
+    dry_run: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Retire, write and update patterns and record the ``DreamRun`` in one transaction."""
+    """Retire, write and update patterns and record the ``DreamRun`` in one transaction.
+
+    With ``dry_run`` the same checks run against the store, but only the ``DreamRun`` is written.
+    """
     prepared = [
         {
             **p,
@@ -537,9 +554,10 @@ def _publish(
             if reason is not None:
                 final_rejected.append({"reason": reason, "proposal": dict(raw)})
                 continue
-            store.pattern_close_op(pattern_id=raw["pattern"], closed_at=at, retired_by=raw["statement"])(conn)
+            if not dry_run:
+                store.pattern_close_op(pattern_id=raw["pattern"], closed_at=at, retired_by=raw["statement"])(conn)
             retired_slots.add(retired_slot)
-            applied.append({**raw, "result": "closed", "reason": "retired_by_statement"})
+            applied.append({**raw, "result": "would_close" if dry_run else "closed", "reason": "retired_by_statement"})
 
         plans: list[dict[str, Any]] = []
         claimed: set[str] = set()
@@ -604,21 +622,28 @@ def _publish(
             existing = plan["existing"]
             support = plan["support"]
             if existing is not None:
-                store.pattern_update_op(
-                    pattern_id=existing["id"], support=len(support), observations=plan["observations"], episodes=support
-                )(conn)
-                applied.append({**public, "pattern_id": existing["id"], "support": len(support), "result": "updated"})
+                if not dry_run:
+                    store.pattern_update_op(
+                        pattern_id=existing["id"], support=len(support), observations=plan["observations"], episodes=support
+                    )(conn)
+                applied.append(
+                    {**public, "pattern_id": existing["id"], "support": len(support),
+                     "result": "would_update" if dry_run else "updated"}
+                )
                 continue
             new_id = pattern_id(plan["slot"], plan["text"])
             if query("MATCH (f:Fact {id: $id}) RETURN f.id AS id", id=new_id):
                 # closed for lost support earlier: fresh evidence makes a new version, not the old node
                 new_id = f"{new_id}-{props['id'][3:]}"
-            store.pattern_write_op(
-                pattern_id=new_id, text=plan["text"], slot=plan["slot"], support=len(support),
-                observations=plan["observations"], episodes=support, recorded_at=at, vec=plan["vec"], run_id=props["id"],
-            )(conn)
-            created.append(new_id)
-            applied.append({**public, "pattern_id": new_id, "support": len(support), "result": "created"})
+            if not dry_run:
+                store.pattern_write_op(
+                    pattern_id=new_id, text=plan["text"], slot=plan["slot"], support=len(support),
+                    observations=plan["observations"], episodes=support, recorded_at=at, vec=plan["vec"], run_id=props["id"],
+                )(conn)
+                created.append(new_id)
+            applied.append(
+                {**public, "pattern_id": new_id, "support": len(support), "result": "would_create" if dry_run else "created"}
+            )
         props["applied"] = json.dumps(applied)
         props["rejected"] = json.dumps(final_rejected)
         props["finishedAt"] = _passes.now()

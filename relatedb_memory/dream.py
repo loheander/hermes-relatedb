@@ -1203,6 +1203,60 @@ def status(home: str | None = None, *, ctx: Any = None, db_path: str | os.PathLi
     }
 
 
+# -- the scheduled tasks, one entry point for the idle tasks and the command (#134) ----
+
+
+TASK_SCOPED = "scoped"
+TASK_MAINTENANCE = "maintenance"
+TASK_PATTERNS = "patterns"
+#: The scheduled Dream tasks by name: ``scoped`` is ``relatedb-dream`` (ADR-0013), ``maintenance`` is
+#: ``relatedb-dream-maintenance`` (ADR-0017) and ``patterns`` is ``relatedb-dream-patterns`` (ADR-0014).
+TASKS = (TASK_SCOPED, TASK_MAINTENANCE, TASK_PATTERNS)
+TASK_IDLE_NAMES = {
+    TASK_SCOPED: IDLE_TASK_NAME,
+    TASK_MAINTENANCE: "relatedb-dream-maintenance",
+    TASK_PATTERNS: PATTERN_IDLE_TASK_NAME,
+}
+
+
+def task_off_message(task: str, config: _config.RelateDBConfig) -> str | None:
+    """Why ``task`` does not run under ``config``, or ``None`` when it does."""
+    if not config.dream:
+        return "Dream Mode is off."
+    if task == TASK_PATTERNS and not config.dream_patterns:
+        return "Pattern inference is off."
+    if task == TASK_MAINTENANCE:
+        from . import maintenance
+
+        if not maintenance.enabled(config):
+            return "Dream maintenance is off."
+    return None
+
+
+def run_task(
+    task: str, ctx: Any, provider: Any, *, dry_run: bool = False, timeout: float | None = None
+) -> dict[str, Any]:
+    """Run the scheduled task ``task`` once through ``provider``; the idle tasks and the ``dream`` command call this.
+
+    The same code runs whoever starts it, so a dry run rehearses what the scheduler runs: with ``dry_run``
+    the model is called and a ``(:DreamRun)`` with ``dryRun`` true is recorded, and nothing else is written.
+    Returns the pass's ``{"outcome", "run_id", "message", ...}``.
+    """
+    if task == TASK_SCOPED:
+        from . import scoped
+
+        return scoped.run_scoped_pass(ctx, provider, timeout=timeout, dry_run=dry_run)
+    if task == TASK_MAINTENANCE:
+        from . import maintenance
+
+        return maintenance.run_maintenance_pass(ctx, provider, timeout=timeout, dry_run=dry_run)
+    if task == TASK_PATTERNS:
+        from . import patterns
+
+        return patterns.run_pattern_pass(ctx, provider, timeout=timeout, dry_run=dry_run)
+    raise ValueError(f"unknown Dream task {task!r}; expected one of {', '.join(TASKS)}")
+
+
 # -- plugin entry point --------------------------------------------------------
 
 
@@ -1215,7 +1269,7 @@ def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None
 
     With ``provider``, the memory provider that holds the store, the idle task runs the scoped pass
     (``relatedb_memory.scoped``, ADR-0013) through that provider's store; without it, the idle task
-    runs the lifecycle of ADR-0009. The manual ``dream`` command always runs the lifecycle.
+    runs the lifecycle of ADR-0009. The manual ``dream`` command runs the same tasks through ``run_task`` (#134).
 
     With ``provider`` and ``dream_patterns`` also true, a second idle task, ``relatedb-dream-patterns``, runs
     the pattern pass of ``relatedb_memory.patterns`` (ADR-0014). Pattern inference needs ``dream``: with
@@ -1238,9 +1292,7 @@ def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None
         if provider is not None:
             if provider.active_config() is None:
                 return "Dream Mode waits for the memory provider to be initialized."
-            from . import scoped
-
-            outcome = scoped.run_scoped_pass(ctx, provider, dry_run=idle_dry_run())
+            outcome = run_task(TASK_SCOPED, ctx, provider, dry_run=idle_dry_run())
             return f"{outcome['outcome']}: {outcome['message']}"
         result = run_dream(ctx, mode="scheduled", embedder=embedder, dry_run=idle_dry_run())
         return f"{result.outcome}: {result.message}"
@@ -1266,11 +1318,7 @@ def _register_pattern_task(ctx: Any, provider: Any, config: _config.RelateDBConf
             return "Pattern inference is off."
         if provider.active_config() is None:
             return "Pattern inference waits for the memory provider to be initialized."
-        if idle_dry_run():  # the pattern pass has no dry run: skip it rather than write under a dry-run switch
-            return f"skipped: {IDLE_DRY_RUN_ENV} is set and the pattern pass has no dry run."
-        from . import patterns
-
-        outcome = patterns.run_pattern_pass(ctx, provider)
+        outcome = run_task(TASK_PATTERNS, ctx, provider, dry_run=idle_dry_run())
         return f"{outcome['outcome']}: {outcome['message']}"
 
     ctx.register_idle_task(
@@ -1296,7 +1344,7 @@ def _register_maintenance_task(ctx: Any, provider: Any, config: _config.RelateDB
             return "Dream maintenance is off."
         if provider.active_config() is None:
             return "Dream maintenance waits for the memory provider to be initialized."
-        outcome = maintenance.run_maintenance_pass(ctx, provider, dry_run=idle_dry_run())
+        outcome = run_task(TASK_MAINTENANCE, ctx, provider, dry_run=idle_dry_run())
         return f"{outcome['outcome']}: {outcome['message']}"
 
     ctx.register_idle_task(

@@ -390,6 +390,28 @@ class RelateStore:
 
         return self.submit(_query)
 
+    def run_read_only(self, cypher: str, /, **params: Any) -> list[dict[str, Any]]:
+        """Execute ``cypher`` on a read-only connection and return row dicts (ADR-0022).
+
+        The database refuses every write, so a mutating statement fails whatever it is
+        spelled like. The statement runs on the worker thread, after every write queued
+        before it and outside any open transaction, so it sees the committed state. The
+        connection is opened per call and closed again; it is a snapshot and persists nothing.
+        """
+        bound = params or None
+        db_path = self._config.db_path
+
+        def _query(_writer: Any) -> list[dict[str, Any]]:
+            from .storage import connect_read_only
+
+            conn = connect_read_only(db_path)
+            try:
+                return list(conn.execute(cypher, bound))
+            finally:
+                conn.close()
+
+        return self.submit(_query)
+
     def record_episode(
         self,
         *,

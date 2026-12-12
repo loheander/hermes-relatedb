@@ -217,7 +217,7 @@ The agent also gets these tools, and the bundled `relatedb-memory` skill teaches
 | `relatedb_forget(slot? \| fact_id?)` | Close a fact. Its history is kept. |
 | `relatedb_as_of(slot, on)` | What was true, and what was believed, on a given date. |
 | `relatedb_provenance(slot? \| fact_id?)` | Source episodes and supersession chain for a fact. |
-| `relatedb_cypher(query, params?)` | Read-only Cypher over the whole graph. |
+| `relatedb_cypher(query, params?)` | Read-only Cypher over the whole graph, unscoped. Runs on a read-only connection, so the database refuses any write. |
 
 `valid_from` and `on` take a date or an ISO-8601 time with an offset, and are stored and compared in UTC (a date means midnight UTC). A tool answers a missing or invalid argument with a JSON `error` that names it; none raises.
 

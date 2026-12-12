@@ -24,6 +24,7 @@ import uuid
 from typing import Any, Callable
 
 from . import dream as _dream
+from . import passes as _passes
 
 _LOG = logging.getLogger(__name__)
 
@@ -74,17 +75,17 @@ def derive_observations_step(
 def _record_failed_step(provider: Any, step: str, message: str, *, stale: bool) -> str | None:
     """Write a failed DreamRun for a step that raised; never raises itself."""
     run_id = f"dr-{uuid.uuid4().hex[:12]}"
-    now = _dream._now()
+    now = _passes.now()
     extra: dict[str, Any] = {"step": step, "error": message, "task": MAINTENANCE_TASK_NAME}
     if stale:
         extra["observationsStale"] = True
-    props = _dream._run_props(
+    props = _passes.run_props(
         run_id=run_id, started=now, mode=MAINTENANCE_RUN_MODE, dry_run=False, outcome="failed", before=None,
         after=None, episodes=[], proposals=[], applied=[], rejected=[], failures=[f"{step}: {message}"],
         extra=extra,
     )
     try:
-        _dream._record_run(provider.store, props)
+        _passes.record_run(provider.store, props)
     except Exception:
         _LOG.warning("relatedb maintenance: could not record the failure of step %s", step, exc_info=True)
         return None

@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from . import config as _config
-from . import dream as _dream
+from . import passes as _passes
 from .embedder import Embedder, format_vector
 from .store import RelateStore, decision_slot
 
@@ -57,9 +57,8 @@ def classify(named: str, episode_projects: Sequence[str | None]) -> str | None:
 
 
 def item_id(scope: str, topic: str, norm_text: str, episode_id: str) -> str:
-    from .scoped import _stable_id
 
-    return _stable_id("hb-", decision_slot(scope, topic), norm_text, episode_id)
+    return _passes.stable_id("hb-", decision_slot(scope, topic), norm_text, episode_id)
 
 
 def _public(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -109,18 +108,18 @@ def as_proposals(store: RelateStore) -> list[dict[str, Any]]:
 
 
 def _read(conn: Any, held_id: str) -> dict[str, Any]:
-    rows = _dream._rows(conn, "MATCH (h:HeldBack {id: $id}) " + _RETURN, id=held_id)
+    rows = _passes.rows(conn, "MATCH (h:HeldBack {id: $id}) " + _RETURN, id=held_id)
     if not rows:
         raise KeyError(f"no held back decision {held_id!r}")
     return rows[0]
 
 
 def _record(conn: Any, run_id: str, started: str, action: str, applied: list[dict[str, Any]]) -> None:
-    props = _dream._run_props(
+    props = _passes.run_props(
         run_id=run_id, started=started, mode=REVIEW_RUN_MODE, dry_run=False, outcome="completed", before=None,
         after=None, episodes=[], proposals=[], applied=applied, rejected=[], failures=[], extra={"action": action},
     )
-    _dream._write_run_op(props, [])(conn)
+    _passes.write_run_op(props, [])(conn)
 
 
 def _resolve_op(
@@ -129,12 +128,12 @@ def _resolve_op(
     """The worker-thread step that resolves one item; returns its public record (never writes a run)."""
 
     def _op(conn: Any) -> dict[str, Any]:
-        from .scoped import _assess_decision, _stable_id
+        from .scoped import assess_decision
 
         row = _read(conn, held_id)
         if row["status"] != PENDING:
             raise ValueError(f"held back decision {held_id!r} is already {row['status']}")
-        now = _dream._now()
+        now = _passes.now()
         entry: dict[str, Any] = {"held_back_id": held_id, "action": action, "text": row["text"]}
         status, resolution, fact_id = REJECTED, None, None
         if action != REJECTED:
@@ -142,7 +141,7 @@ def _resolve_op(
             if not target:
                 raise ValueError("this decision names no project; reassign it to one")
             slot = decision_slot(target, row["topic"])
-            reason, equal = _assess_decision(conn, slot, row["text"], row["at"], store_revision(conn))
+            reason, equal = assess_decision(conn, slot, row["text"], row["at"], store_revision(conn))
             if reason == "older_than_current":
                 status, resolution = SUPERSEDED, reason
             elif reason is not None:
@@ -150,7 +149,7 @@ def _resolve_op(
             else:
                 status = APPROVED if action == APPROVED else REASSIGNED
                 if equal is None:
-                    fact_id = _stable_id("f-hb-", held_id, target)
+                    fact_id = _passes.stable_id("f-hb-", held_id, target)
                     store.fact_write_op(
                         fact_id=fact_id, text=row["text"], slot=slot, valid_from=row["at"],
                         recorded_at=row["at"], episode_id=row["episode"], about_keys=(), vec=vec,
@@ -196,7 +195,7 @@ def _act(provider: Any, held_ids: Sequence[str], action: str, scope: str | None)
         scope = _config.parse_scope(scope, "project")
     embedder: Embedder = provider.embedder
     run_id = f"dr-{uuid.uuid4().hex[:12]}"
-    started = _dream._now()
+    started = _passes.now()
     results: list[dict[str, Any]] = []
     vectors: dict[str, str | None] = {}
     if action != REJECTED:
@@ -215,8 +214,7 @@ def _act(provider: Any, held_ids: Sequence[str], action: str, scope: str | None)
                 {"fid": fact_id, "rid": run_id},
             )
 
-    with store.transaction():
-        store.submit(_op)
+    store.publish(_op)
     by_id = {r["id"]: r for r in store.run("MATCH (h:HeldBack) WHERE h.id IN $ids " + _RETURN, ids=list(held_ids))}
     return [{**_public(by_id[i]), "run_id": run_id} for i in held_ids]
 

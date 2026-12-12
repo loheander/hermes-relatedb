@@ -30,15 +30,13 @@ import hashlib
 import json
 import logging
 import re
-import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
 from typing import Any
 
 from . import config as _config
 from . import dream as _dream
+from . import passes as _passes
 from . import llm_compat as _llm_compat
-from . import strict as _strict
 from .embedder import Embedder, format_vector
 from .schema import DELIBERATE_ORIGINS
 from .scoped import normalise_text, normalise_topic
@@ -359,7 +357,7 @@ def _refresh_support(store: RelateStore, min_episodes: int, at: str) -> list[dic
         changes.clear()
 
         def query(cypher: str, /, **params: Any) -> list[dict[str, Any]]:
-            return _dream._rows(conn, cypher, **params)
+            return _passes.rows(conn, cypher, **params)
 
         for row in query(
             "MATCH (p:Fact) WHERE p.kind = $kind AND p.closedAt IS NULL "
@@ -374,8 +372,7 @@ def _refresh_support(store: RelateStore, min_episodes: int, at: str) -> list[dic
                 store.pattern_update_op(pattern_id=row["id"], support=support)(conn)
                 changes.append({"pattern_id": row["id"], "result": "updated", "support": support})
 
-    with store.transaction():
-        store.submit(_op)
+    store.publish(_op)
     return list(changes)
 
 
@@ -420,93 +417,48 @@ def run_pattern_pass(ctx: Any, provider: Any, *, timeout: float | None = None) -
     config = provider.config
     store: RelateStore = provider.store
     embedder: Embedder = provider.embedder
-    _dream._register_auxiliary_task(ctx)
-    strict = config.dream_fallback == "refuse"
-    if strict:
-        _strict.register_hooks(ctx)
-    started = _dream._now()
-    run_id = f"dr-{uuid.uuid4().hex[:12]}"
+    strict = _passes.begin_pass(ctx, config)
+    started = _passes.now()
     refreshed: list[dict[str, Any]] = []
     revision = store.revision()
-    route, refusal = _dream.pass_route(ctx, strict)
-    every: list[Any] = []
-    rejected: list[dict[str, Any]] = []
-    intended: dict[str, Any] = {"slot": _dream.TASK_KEY}
-    if route is not None:
-        intended.update(provider=route.provider, model=route.model)
-
-    def props_for(outcome: str, **kwargs: Any) -> dict[str, Any]:
-        return _dream._run_props(
-            run_id=run_id, started=started, mode=PATTERN_RUN_MODE, dry_run=False, outcome=outcome, before=None,
-            after=None, episodes=[], proposals=kwargs.pop("proposals", every),
-            applied=kwargs.pop("applied", refreshed), rejected=kwargs.pop("rejected", rejected),
-            failures=kwargs.pop("failures", []), extra={**intended, "revision": revision, **kwargs.pop("extra", {})},
-        )
+    route, refusal = _passes.pass_route(ctx, strict)
+    run = _passes.PassRun(store, mode=PATTERN_RUN_MODE, route=route, revision=revision, label="pattern pass")
+    run_id = run.run_id
 
     def result(outcome: str, message: str, **extra: Any) -> dict[str, Any]:
-        return {"outcome": outcome, "run_id": run_id, "applied": list(refreshed), "rejected": rejected, "message": message, **extra}
+        return {"outcome": outcome, "run_id": run_id, "applied": list(refreshed), "rejected": run.rejected, "message": message, **extra}
 
     try:
-        refreshed = _refresh_support(store, config.dream_pattern_min_episodes, started)
-        revision = store.revision()
+        refreshed = run.applied = _refresh_support(store, config.dream_pattern_min_episodes, started)
+        run.extra["revision"] = revision = store.revision()
     except Exception as exc:  # the refresh is one transaction: a failure leaves the store as it was
-        message = f"{type(exc).__name__}: {exc}"
-        _LOG.warning("relatedb dream pattern pass %s failed in the support refresh: %s", run_id, message)
-        try:
-            _dream._record_run(store, props_for("failed", failures=[message], extra={"error": message}))
-        except Exception:
-            _LOG.warning("relatedb dream pattern pass %s: could not record the failure", run_id, exc_info=True)
+        message, _ = run.fail_exception(exc)
         return result("failed", message)
     if refusal is not None:
-        reason, message = refusal
-        _dream._record_run(store, props_for("refused", failures=[message], extra={"error": message, "reason": reason}))
+        reason, message = run.refuse(refusal)
         return result("refused", message, **({"reason": reason} if reason else {}))
     assert route is not None
     items = _model_input(store, config.dream_batch_size)
     if not items:
-        _dream._record_run(store, props_for("skipped"))
+        run.record("skipped")
         return result("skipped", "No observations or patterns to look at.")
 
-    kwargs: dict[str, Any] = dict(
-        instructions=PATTERN_INSTRUCTIONS,
-        input=_llm_compat.text_blocks(items),
-        json_schema=PATTERN_SCHEMA,
-        schema_name=PATTERN_SCHEMA_NAME,
-        purpose="relatedb dream patterns",
-        task=_dream.TASK_KEY,
-    )
-    if timeout is not None:
-        kwargs["timeout"] = timeout
-    answered: dict[str, Any] = {}
-    scope: _strict.DreamScope | None = None
     try:
-        with _strict.dream_scope(route) if strict else nullcontext(None) as scope:
-            answer = _llm_compat.get_llm(ctx).complete_structured(**kwargs)
-        provider_name = _dream._text_or(getattr(answer, "provider", None), route.provider)
-        model_name = _dream._text_or(getattr(answer, "model", None), route.model)
-        answered = {"provider": provider_name, "model": model_name}
-        if scope is not None:
-            violation = _strict.verify(route, provider_name, model_name, scope.attempts)
-            if violation is not None:
-                raise _strict.RouteViolation(violation)
-        if not _dream.same_route(route.provider, route.model, provider_name, model_name, route.fallback_chain):
-            answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
-        every, patterns, retirements, rejected = validate_answer(getattr(answer, "parsed", None))
+        answer = run.answer(
+            strict,
+            lambda: _passes.complete(
+                ctx, timeout=timeout, instructions=PATTERN_INSTRUCTIONS, input=_llm_compat.text_blocks(items),
+                json_schema=PATTERN_SCHEMA, schema_name=PATTERN_SCHEMA_NAME, purpose="relatedb dream patterns",
+            ),
+        )
+        run.every, patterns, retirements, run.rejected = validate_answer(getattr(answer, "parsed", None))
         applied, rejected = _publish(
-            store, props_for=props_for, revision=revision, patterns=patterns, retirements=retirements,
-            rejected=rejected, answered=answered, every=every, refreshed=refreshed, embedder=embedder,
+            store, props_for=run.props_for, revision=revision, patterns=patterns, retirements=retirements,
+            rejected=run.rejected, answered=run.answered, every=run.every, refreshed=refreshed, embedder=embedder,
             min_episodes=config.dream_pattern_min_episodes, strict_provenance=config.dream_strict_provenance,
         )
     except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
-        message = f"{type(exc).__name__}: {exc}"
-        reason = _strict.ROUTE_VIOLATED if isinstance(exc, _strict.RouteViolation) else None
-        _LOG.warning("relatedb dream pattern pass %s failed: %s", run_id, message)
-        try:
-            _dream._record_run(
-                store, props_for("failed", failures=[message], extra={**answered, "error": message, "reason": reason})
-            )
-        except Exception:
-            _LOG.warning("relatedb dream pattern pass %s: could not record the failure", run_id, exc_info=True)
+        message, reason = run.fail_exception(exc)
         return result("failed", message, **({"reason": reason} if reason else {}))
     done = f"Looked at {len(items)} items."
     return {"outcome": "completed", "run_id": run_id, "applied": applied, "rejected": rejected, "message": done}
@@ -522,7 +474,7 @@ def _assess_retirement(
     if not patterns:
         return PATTERN_NOT_OPEN, ""
     slot = patterns[0]["slot"]
-    if _dream._slot_changed_since(conn, slot, revision):
+    if _passes.slot_changed_since(conn, slot, revision):
         return _dream.STALE_REVISION, slot
     statements = query(
         "MATCH (f:Fact {id: $id}) WHERE f.closedAt IS NULL AND f.kind IS NULL AND f.origin IN $origins "
@@ -569,7 +521,7 @@ def _publish(
     applied: list[dict[str, Any]] = []
     final_rejected: list[dict[str, Any]] = []
     props: dict[str, Any] = props_for("completed", extra=answered, proposals=list(every))
-    at = _dream._now()
+    at = _passes.now()
 
     def _op(conn: Any) -> None:
         applied.clear()
@@ -577,7 +529,7 @@ def _publish(
         final_rejected[:] = rejected
 
         def query(cypher: str, /, **params: Any) -> list[dict[str, Any]]:
-            return _dream._rows(conn, cypher, **params)
+            return _passes.rows(conn, cypher, **params)
 
         retired_slots: set[str] = set()  # this pass's own closes advance the revision of these slots
         for raw in retirements:
@@ -610,7 +562,7 @@ def _publish(
                 pass
             elif slot in claimed:
                 reason = DUPLICATE_SLOT
-            elif slot not in retired_slots and _dream._slot_changed_since(conn, slot, revision):
+            elif slot not in retired_slots and _passes.slot_changed_since(conn, slot, revision):
                 reason = _dream.STALE_REVISION
             else:
                 occupants = query(
@@ -669,15 +621,14 @@ def _publish(
             applied.append({**public, "pattern_id": new_id, "support": len(support), "result": "created"})
         props["applied"] = json.dumps(applied)
         props["rejected"] = json.dumps(final_rejected)
-        props["finishedAt"] = _dream._now()
-        _dream._write_run_op(props, [])(conn)
+        props["finishedAt"] = _passes.now()
+        _passes.write_run_op(props, [])(conn)
         for fact_id in created:
             conn.execute(
                 "MATCH (f:Fact {id: $fid}), (r:DreamRun {id: $rid}) MERGE (f)-[:PROPOSED_BY]->(r)",
                 {"fid": fact_id, "rid": props["id"]},
             )
 
-    with store.transaction():
-        store.submit(_op)
+    store.publish(_op)
     return list(applied), list(final_rejected)
 

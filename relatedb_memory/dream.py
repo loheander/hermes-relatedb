@@ -57,10 +57,8 @@ import hashlib
 import json
 import logging
 import os
-import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,15 +66,17 @@ from typing import Any
 
 from . import config as _config
 from . import llm_compat as _llm_compat
+from . import passes
 from . import strict as _strict
 from .embedder import Embedder, format_vector, get_embedder
+from .passes import is_transient, pass_route, same_route, strict_refusal  # noqa: F401 (public re-exports)
 from .route import HOW_TO_SET, RouteUnavailable, SlotRoute, resolve_route
 from .schema import OBSERVATION_KINDS, OBSERVATION_ORIGINS, OBSERVATION_SPEAKERS
 from .store import RelateStore, bump_revision, conflict_op, read_revision
 
 _LOG = logging.getLogger(__name__)
 
-TASK_KEY = "relatedb_consolidation"  # the same key as ``route.TASK_KEY``
+TASK_KEY = passes.TASK_KEY
 IDLE_TASK_NAME = "relatedb-dream"
 IDLE_DRY_RUN_ENV = "RELATEDB_DREAM_DRY_RUN"
 
@@ -193,10 +193,6 @@ class DreamResult:
 
 def hermes_home() -> str:
     return os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _parse_time(value: str) -> datetime:
@@ -339,74 +335,6 @@ def _correction_shape_error(raw: Mapping[str, Any]) -> str | None:
 # -- persistence ---------------------------------------------------------------
 
 
-def _run_props(
-    *,
-    run_id: str,
-    started: str,
-    mode: str,
-    dry_run: bool,
-    outcome: str,
-    before: str | None,
-    after: str | None,
-    episodes: Sequence[str],
-    proposals: Sequence[Any],
-    applied: Sequence[Any],
-    rejected: Sequence[Any],
-    failures: Sequence[str],
-    extra: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    props: dict[str, Any] = {
-        "id": run_id,
-        "startedAt": started,
-        "finishedAt": _now(),
-        "mode": mode,
-        "dryRun": bool(dry_run),
-        "outcome": outcome,
-        "episodes": json.dumps(list(episodes)),
-        "proposals": json.dumps(list(proposals)),
-        "applied": json.dumps(list(applied)),
-        "rejected": json.dumps(list(rejected)),
-        "failures": json.dumps(list(failures)),
-    }
-    if before is not None:
-        props["checkpointBefore"] = before
-    if after is not None:
-        props["checkpointAfter"] = after
-    for key, value in (extra or {}).items():
-        if value is not None:
-            props[key] = value
-    return props
-
-
-def _write_run_op(props: Mapping[str, Any], episode_ids: Sequence[str]) -> Callable[[Any], None]:
-    def _op(conn: Any) -> None:
-        conn.execute("MERGE (r:DreamRun {id: $id}) SET r += $props", {"id": props["id"], "props": dict(props)})
-        for episode_id in episode_ids:
-            conn.execute(
-                "MATCH (r:DreamRun {id: $id}), (ep:Episode {id: $ep}) MERGE (r)-[:PROCESSED]->(ep)",
-                {"id": props["id"], "ep": episode_id},
-            )
-
-    return _op
-
-
-def _record_run(store: RelateStore, props: Mapping[str, Any]) -> None:
-    """Write a run that carries no applied changes (skipped, failed) in its own write."""
-    store.submit(_write_run_op(props, []))
-
-
-def _rows(conn: Any, cypher: str, **params: Any) -> list[dict[str, Any]]:
-    return list(conn.execute(cypher, params or None))
-
-
-def _slot_changed_since(conn: Any, slot: str | None, revision: int) -> bool:
-    """Whether any fact of ``slot`` (open or closed) was written or closed after ``revision``."""
-    if slot is None:
-        return False
-    rows = _rows(conn, "MATCH (f:Fact) WHERE f.slot = $slot AND f.revision > $rev RETURN count(f) AS c", slot=slot, rev=revision)
-    return bool(rows and rows[0]["c"])
-
-
 def _assess(conn: Any, proposal: Mapping[str, Any], revision: int) -> tuple[str | None, dict[str, Any]]:
     """Check one fact or correction proposal against the store as it is now (ADR-0012).
 
@@ -420,7 +348,7 @@ def _assess(conn: Any, proposal: Mapping[str, Any], revision: int) -> tuple[str 
         ids = list(dict.fromkeys(proposal["corrects"]))
         found = {
             r["id"]: r
-            for r in _rows(
+            for r in passes.rows(
                 conn,
                 "MATCH (f:Fact) WHERE f.id IN $ids "
                 "RETURN f.id AS id, f.slot AS slot, f.closedAt AS closed, f.revision AS rev",
@@ -434,7 +362,7 @@ def _assess(conn: Any, proposal: Mapping[str, Any], revision: int) -> tuple[str 
             return STALE_REVISION, {}
         if proposal["certainty"] == "clear":
             slots = {t["slot"] for t in targets}
-            if any(_slot_changed_since(conn, slot, revision) for slot in slots):
+            if any(passes.slot_changed_since(conn, slot, revision) for slot in slots):
                 return STALE_REVISION, {}
         if any(t["closed"] is not None for t in targets):
             return "source_closed", {}
@@ -448,17 +376,17 @@ def _assess(conn: Any, proposal: Mapping[str, Any], revision: int) -> tuple[str 
             slot = proposal["slot"]
             if slot in {t["slot"] for t in targets}:
                 return "ambiguous_same_slot", {}
-            if _slot_changed_since(conn, slot, revision):
+            if passes.slot_changed_since(conn, slot, revision):
                 return STALE_REVISION, {}
     else:
         slot = proposal["slot"]
-        if _slot_changed_since(conn, slot, revision):
+        if passes.slot_changed_since(conn, slot, revision):
             return STALE_REVISION, {}
-    open_in_slot = _rows(conn, "MATCH (f:Fact) WHERE f.slot = $slot AND f.closedAt IS NULL RETURN f.id AS id, f.text AS text, f.origin AS origin", slot=slot)
+    open_in_slot = passes.rows(conn, "MATCH (f:Fact) WHERE f.slot = $slot AND f.closedAt IS NULL RETURN f.id AS id, f.text AS text, f.origin AS origin", slot=slot)
     if any(r["origin"] == "correction" for r in open_in_slot):
         return CONTRADICTS_EXPLICIT, {}
     if kind == "correction":
-        covered = _rows(
+        covered = passes.rows(
             conn,
             "MATCH (f:Fact) WHERE f.closedAt IS NULL AND toLower(trim(f.text)) = $text RETURN f.id AS id LIMIT 1",
             text=proposal["text"].strip().lower(),
@@ -520,7 +448,7 @@ def _publish(
             props.pop("checkpointAfter", None)
             if after is not None:
                 props["checkpointAfter"] = after
-        write_run = _write_run_op(props, processed_ids)
+        write_run = passes.write_run_op(props, processed_ids)
         created: list[str] = []
         written: dict[tuple[str, str], str] = {}
         for proposal, plan in plans:
@@ -566,7 +494,7 @@ def _publish(
                 )
         props["applied"] = json.dumps(applied)
         props["rejected"] = json.dumps(rejected)
-        props["finishedAt"] = _now()
+        props["finishedAt"] = passes.now()
         write_run(conn)
         for fact_id in created:
             conn.execute(
@@ -579,8 +507,7 @@ def _publish(
                 {"pid": profile["id"], "rid": props["id"]},
             )
 
-    with store.transaction():
-        store.submit(_op)
+    store.publish(_op)
     return applied, rejected
 
 
@@ -595,11 +522,11 @@ def rollback_run(store: RelateStore, run_id: str, *, now: str | None = None) -> 
     run is covered: its observations carry the run's id and are closed like any derived fact, so a
     later pattern run no longer sees them (ADR-0017).
     """
-    stamp = now or _now()
+    stamp = now or passes.now()
     result: dict[str, Any] = {}
 
     def _op(conn: Any) -> None:
-        runs = _rows(conn, "MATCH (r:DreamRun {id: $id}) RETURN r.outcome AS outcome, r.dryRun AS dry, r.rolledBackAt AS rolled", id=run_id)
+        runs = passes.rows(conn, "MATCH (r:DreamRun {id: $id}) RETURN r.outcome AS outcome, r.dryRun AS dry, r.rolledBackAt AS rolled", id=run_id)
         if not runs:
             raise ValueError(f"no Dream run with id {run_id!r}")
         if runs[0]["rolled"] is not None:
@@ -607,14 +534,14 @@ def rollback_run(store: RelateStore, run_id: str, *, now: str | None = None) -> 
         if runs[0]["outcome"] != "completed" or runs[0]["dry"]:
             raise ValueError(f"Dream run {run_id!r} did not apply anything, so there is nothing to roll back")
         revision = bump_revision(conn)
-        closed = _rows(
+        closed = passes.rows(
             conn,
             "MATCH (f:Fact) WHERE f.runId = $id AND f.closedAt IS NULL "
             "SET f.validTo = $now, f.closedAt = $now, f.revision = $rev RETURN f.id AS id",
             id=run_id, now=stamp, rev=revision,
         )
         # Observations stored before they carried a runId are linked to their run by PROPOSED_BY.
-        closed += _rows(
+        closed += passes.rows(
             conn,
             "MATCH (f:Observation)-[:PROPOSED_BY]->(r:DreamRun {id: $id, mode: $mode}) "
             "WHERE f.runId IS NULL AND f.closedAt IS NULL "
@@ -622,13 +549,12 @@ def rollback_run(store: RelateStore, run_id: str, *, now: str | None = None) -> 
             id=run_id, mode=OBSERVATION_RUN_MODE, now=stamp, rev=revision,
         )
         edges = "MATCH (a:Fact)-[c:CONFLICTS_WITH]->(b:Fact) WHERE a.runId = $id OR b.runId = $id "
-        removed = _rows(conn, edges + "RETURN count(c) AS n", id=run_id)
+        removed = passes.rows(conn, edges + "RETURN count(c) AS n", id=run_id)
         conn.execute(edges + "DELETE c", {"id": run_id})
         conn.execute("MATCH (r:DreamRun {id: $id}) SET r.rolledBackAt = $now", {"id": run_id, "now": stamp})
         result.update(run_id=run_id, closed=sorted(r["id"] for r in closed), conflicts_removed=int(removed[0]["n"]) if removed else 0, rolled_back_at=stamp)
 
-    with store.transaction():
-        store.submit(_op)
+    store.publish(_op)
     return result
 
 
@@ -789,7 +715,7 @@ def derive_observations(
     config = store.config if store is not None else _profile_config(home, db_path)
     if limit is not None:
         config = replace(config, dream_batch_size=int(limit))
-    _register_auxiliary_task(ctx)
+    passes.register_auxiliary_task(ctx)
     strict = config.dream_fallback == "refuse"
     route: SlotRoute | None = None
     refusal: tuple[str, str] | None = None
@@ -798,7 +724,7 @@ def derive_observations(
         try:
             route = resolve_route(ctx, TASK_KEY)
             refusal = (
-                ("route_unavailable", f"{route.refusal()}. {HOW_TO_SET}") if route.refusal() else _strict_refusal(route)
+                ("route_unavailable", f"{route.refusal()}. {HOW_TO_SET}") if route.refusal() else strict_refusal(route)
             )
         except RouteUnavailable as exc:
             refusal = ("route_unavailable", f"cannot resolve the route of auxiliary task {TASK_KEY!r}: {exc}")
@@ -808,27 +734,17 @@ def derive_observations(
     if store is None:
         dim = embedder.dim if embedder is not None else (_store_dim(config.db_path) or get_embedder(config.embedding_model).dim)
         store = open_store(config, dim)
-    started = _now()
-    run_id = f"dr-{uuid.uuid4().hex[:12]}"
-    batch_ids: list[str] = []
-    every: list[Any] = []
-    rejected: list[dict[str, Any]] = []
+    run = passes.PassRun(
+        store, mode=OBSERVATION_RUN_MODE, dry_run=dry_run, intended=False, extra={"slot": TASK_KEY, **(run_extra or {})},
+        label="observations run", route=route,
+    )
+    run_id, every, rejected = run.run_id, run.every, run.rejected
     try:
-        def props_for(outcome: str, **kwargs: Any) -> dict[str, Any]:
-            return _run_props(
-                run_id=run_id, started=started, mode=OBSERVATION_RUN_MODE, dry_run=dry_run, outcome=outcome,
-                before=None, after=None, episodes=batch_ids, proposals=kwargs.pop("proposals", every),
-                applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", rejected),
-                failures=kwargs.pop("failures", []),
-                extra={"slot": TASK_KEY, **(run_extra or {}), **kwargs.pop("extra", {})},
-            )
-
         def outcome(name: str, **extra: Any) -> dict[str, Any]:
             return {"created": [], "rejected": rejected, "unchanged": [], "run_id": run_id, "outcome": name, **extra}
 
         if refusal is not None:
-            reason, message = refusal
-            _record_run(store, props_for("refused", failures=[message], extra={"error": message, "reason": reason}))
+            reason, message = run.refuse(refusal)
             return outcome("refused", error=message, reason=reason)
         if only_new:  # a scheduled pass moves on past episodes an earlier completed run already read
             batch = store.run(
@@ -839,9 +755,9 @@ def derive_observations(
             )
         else:
             batch = _select_batch(store.run, None, config.dream_batch_size)
-        batch_ids = [row["id"] for row in batch]
+        batch_ids = run.batch_ids = [row["id"] for row in batch]
         if not batch:
-            _record_run(store, props_for("skipped"))
+            run.record("skipped")
             return outcome("skipped")
         facts = store.run(
             "MATCH (f:Fact)-[:FROM]->(ep:Episode) WHERE ep.id IN $ids AND f.closedAt IS NULL "
@@ -851,29 +767,16 @@ def derive_observations(
         items = [{"id": r["id"], "type": "episode", "text": r["text"]} for r in batch] + [
             {"id": r["id"], "type": "fact", "text": r["text"]} for r in facts
         ]
-        kwargs: dict[str, Any] = dict(
-            instructions=OBSERVATION_INSTRUCTIONS,
-            input=_llm_compat.text_blocks(items),
-            json_schema=OBSERVATION_SCHEMA,
-            schema_name=OBSERVATION_SCHEMA_NAME,
-            purpose="relatedb dream observations",
-            task=TASK_KEY,
-        )
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        scope: _strict.DreamScope | None = None
-        answered: dict[str, Any] = {}
         try:
-            with _strict.dream_scope(route) if strict and route is not None else nullcontext(None) as scope:
-                result = _llm_compat.get_llm(ctx).complete_structured(**kwargs)
-            provider = _text_or(getattr(result, "provider", None), route.provider if route else "")
-            model = _text_or(getattr(result, "model", None), route.model if route else "")
-            if provider or model:
-                answered = {"provider": provider, "model": model}
-            if scope is not None and route is not None:
-                violation = _strict.verify(route, provider, model, scope.attempts)
-                if violation is not None:
-                    raise _strict.RouteViolation(violation)
+            result = run.answer(
+                strict,
+                lambda: passes.complete(
+                    ctx, timeout=timeout, instructions=OBSERVATION_INSTRUCTIONS, input=_llm_compat.text_blocks(items),
+                    json_schema=OBSERVATION_SCHEMA, schema_name=OBSERVATION_SCHEMA_NAME,
+                    purpose="relatedb dream observations",
+                ),
+                note_fallback=False,
+            )
             parsed = getattr(result, "parsed", None)
             if not isinstance(parsed, Mapping) or set(parsed) != {"observations"} or not isinstance(
                 parsed["observations"], list
@@ -881,19 +784,10 @@ def derive_observations(
                 raise ValueError("model answer is not an object with a single 'observations' list")
             every.extend(item if isinstance(item, dict) else {"value": repr(item)} for item in parsed["observations"])
             created, unchanged = _store_observations(
-                store, config, embedder, props_for, every, rejected, answered, dry_run=dry_run
+                store, config, embedder, run.props_for, every, rejected, run.answered, dry_run=dry_run
             )
         except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
-            message = f"{type(exc).__name__}: {exc}"
-            reason = _strict.ROUTE_VIOLATED if isinstance(exc, _strict.RouteViolation) else None
-            _LOG.warning("relatedb dream observations run %s failed: %s", run_id, message)
-            try:
-                _record_run(
-                    store,
-                    props_for("failed", failures=[message], extra={**answered, "error": message, "reason": reason}),
-                )
-            except Exception:
-                _LOG.warning("relatedb dream run %s: could not record the failure", run_id, exc_info=True)
+            message, reason = run.fail_exception(exc)
             return outcome("failed", error=message, **({"reason": reason} if reason else {}))
         if config.dedupe and created and not dry_run:
             try:
@@ -948,7 +842,7 @@ def _store_observations(
         valid.append({**raw, "id": oid, "sources": sources, "episodes": episodes})
     if valid and embedder is None:
         embedder = get_embedder(config.embedding_model)
-    now = _now()
+    now = passes.now()
     prepared = [
         {**o, "vec": format_vector(embedder.embed_one(o["text"]), expected_dim=embedder.dim)}
         for o in valid
@@ -961,7 +855,7 @@ def _store_observations(
         for o in prepared
     ] + [{**u["proposal"], "result": "unchanged"} for u in unchanged]
     props = props_for("completed", applied=applied, extra=answered)
-    run_op = _write_run_op(props, [] if dry_run else json.loads(props["episodes"]))
+    run_op = passes.write_run_op(props, [] if dry_run else json.loads(props["episodes"]))
 
     def _op(conn: Any) -> None:
         if dry_run:
@@ -979,8 +873,7 @@ def _store_observations(
                 {"fid": o["id"], "rid": props["id"]},
             )
 
-    with store.transaction():
-        store.submit(_op)
+    store.publish(_op)
     return [o["id"] for o in prepared], unchanged
 
 
@@ -1021,17 +914,6 @@ def _profile_config(home: str | None, db_path: str | os.PathLike[str] | None) ->
     return config
 
 
-def is_transient(exc: BaseException) -> bool:
-    """A timeout, connection error or 5xx: worth another attempt on the same model."""
-    if isinstance(exc, (TimeoutError, ConnectionError)):
-        return True
-    status = getattr(exc, "status_code", None)
-    if isinstance(status, int):
-        return status >= 500
-    name = type(exc).__name__.lower()
-    return "timeout" in name or "connection" in name
-
-
 def run_dream(
     ctx: Any,
     *,
@@ -1058,7 +940,7 @@ def run_dream(
     config = store.config if store is not None else _profile_config(home, db_path)
     if limit is not None:
         config = replace(config, dream_batch_size=int(limit))
-    _register_auxiliary_task(ctx)  # a manual run may start from a context that never ran register()
+    passes.register_auxiliary_task(ctx)  # a manual run may start from a context that never ran register()
     if config.dream_fallback == "refuse":
         _strict.register_hooks(ctx)  # likewise for the strict route hooks
     try:
@@ -1085,24 +967,11 @@ def run_dream(
 
 def _call_model(ctx: Any, batch: Sequence[Mapping[str, Any]], *, timeout: float | None, retries: int) -> Any:
     """One logical model call through the consolidation slot, with ``retries`` extra attempts on transient errors."""
-    kwargs: dict[str, Any] = dict(
-        instructions=INSTRUCTIONS,
+    return passes.complete(
+        ctx, timeout=timeout, retries=retries, instructions=INSTRUCTIONS,
         input=_llm_compat.text_blocks({"id": row["id"], "text": row["text"]} for row in batch),
-        json_schema=PROPOSAL_SCHEMA,
-        schema_name=SCHEMA_NAME,
-        purpose="relatedb dream consolidation",
-        task=TASK_KEY,
+        json_schema=PROPOSAL_SCHEMA, schema_name=SCHEMA_NAME, purpose="relatedb dream consolidation",
     )
-    if timeout is not None:
-        kwargs["timeout"] = timeout
-    for attempt in range(retries + 1):
-        try:
-            return _llm_compat.get_llm(ctx).complete_structured(**kwargs)
-        except Exception as exc:
-            if attempt >= retries or not is_transient(exc):
-                raise
-            _LOG.info("relatedb dream: transient model failure, retrying (%d/%d): %s", attempt + 1, retries, exc)
-    raise AssertionError("unreachable")
 
 
 def _run(
@@ -1119,50 +988,38 @@ def _run(
     retries: int = 0,
     run_extra: Mapping[str, Any] | None = None,
 ) -> DreamResult:
-    started = _now()
-    run_id = f"dr-{uuid.uuid4().hex[:12]}"
     before = _read_checkpoint(store.run)
-    run_revision = store.revision()  # what this run assumes; a later change makes its proposals stale
-    intended = {"slot": TASK_KEY}
-    if route is not None:
-        intended.update(provider=route.provider, model=route.model)
+    run = passes.PassRun(
+        store, mode=mode, dry_run=dry_run, route=route, before=before,
+        revision=store.revision(),  # what this run assumes; a later change makes its proposals stale
+        extra=run_extra, label="run",
+    )
+    run_id = run.run_id
     report = route.report_lines() if route is not None else []
-
-    def props_for(outcome: str, **kwargs: Any) -> dict[str, Any]:
-        return _run_props(
-            run_id=run_id, started=started, mode=mode, dry_run=dry_run, outcome=outcome, before=before,
-            episodes=kwargs.pop("episodes", batch_ids), proposals=kwargs.pop("proposals", []),
-            applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", []),
-            failures=kwargs.pop("failures", []), after=kwargs.pop("after", None),
-            extra={**intended, "revision": run_revision, **(run_extra or {}), **kwargs.pop("extra", {})},
-        )
 
     refusal = route_error or (route.refusal() if route is not None else None)
     if refusal is not None:
-        batch_ids: list[str] = []
         message = f"Dream Mode refused: {refusal}. {HOW_TO_SET}"
-        _record_run(store, props_for("refused", failures=[message], extra={"error": message}))
+        run.record("refused", failures=[message], extra={"error": message})
         return DreamResult(
             "refused", 1, message, run_id, dry_run, failures=[message],
-            provider=intended.get("provider"), model=intended.get("model"),
+            provider=run.intended.get("provider"), model=run.intended.get("model"),
         )
     assert route is not None
     strict = config.dream_fallback == "refuse"
     if strict:
-        refused = _strict_refusal(route)
+        refused = strict_refusal(route)
         if refused is not None:
-            reason, message = refused
-            batch_ids = []
-            _record_run(store, props_for("refused", failures=[message], extra={"error": message, "reason": reason}))
+            reason, message = run.refuse(refused)
             return DreamResult(
                 "refused", 1, message, run_id, dry_run, failures=[message],
                 provider=route.provider, model=route.model, report=report, reason=reason,
             )
 
     batch = _select_batch(store.run, before, config.dream_batch_size)
-    batch_ids = [row["id"] for row in batch]
+    batch_ids = run.batch_ids = [row["id"] for row in batch]
     if not batch:
-        _record_run(store, props_for("skipped"))
+        run.record("skipped")
         return DreamResult(
             "skipped", 0, "No new episodes to process.", run_id, dry_run,
             provider=route.provider, model=route.model, report=report,
@@ -1170,28 +1027,16 @@ def _run(
 
     every: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
-    answered: dict[str, Any] = {}
-    scope: _strict.DreamScope | None = None
     try:
-        with _strict.dream_scope(route) if strict else nullcontext(None) as scope:
-            result = _call_model(ctx, batch, timeout=timeout, retries=retries)
-        provider = _text_or(getattr(result, "provider", None), route.provider)
-        model = _text_or(getattr(result, "model", None), route.model)
-        answered = {"provider": provider, "model": model}
-        if scope is not None:
-            violation = _strict.verify(route, provider, model, scope.attempts)
-            if violation is not None:
-                if not same_route(route.provider, route.model, provider, model):
-                    answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
-                raise _strict.RouteViolation(violation)
-        if not same_route(route.provider, route.model, provider, model, route.fallback_chain):
-            answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
+        result = run.answer(strict, lambda: _call_model(ctx, batch, timeout=timeout, retries=retries))
+        answered = run.answered
+        if answered.get("fellBack"):
             report.append(
                 f"Warning: the chosen model {route.model} ({route.provider}) failed and Hermes used the fallback "
-                f"model {model} from provider {provider}, which received the excerpts."
+                f"model {answered['model']} from provider {answered['provider']}, which received the excerpts."
             )
         every, valid, rejected = validate_proposals(getattr(result, "parsed", None), batch_ids)
-        now = _now()
+        now = passes.now()
         if any(p["kind"] in ("fact", "correction") for p in valid) and embedder is None:
             embedder = get_embedder(config.embedding_model)
         facts = [
@@ -1204,19 +1049,19 @@ def _run(
             if p["kind"] in ("fact", "correction") and embedder is not None
         ]
         profiles = [{**p, "id": f"pp-{uuid.uuid4().hex[:12]}"} for p in valid if p["kind"] == "profile"]
-        props = props_for("completed", proposals=every, rejected=rejected, extra=answered)
+        props = run.props_for("completed", proposals=every, rejected=rejected, extra=answered)
         if dry_run:
             facts, profiles = [], []
         applied, rejected = _publish(
-            store, props=props, batch=batch, before=before, revision=run_revision, proposals=facts,
+            store, props=props, batch=batch, before=before, revision=run.extra["revision"], proposals=facts,
             profiles=profiles, now=now, advance=not dry_run,
         )
     except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
         message = f"{type(exc).__name__}: {exc}"
         reason = None
         violation = str(exc) if isinstance(exc, _strict.RouteViolation) else None
-        if violation is None and scope is not None:  # a failed strict call may still have reached another model
-            violation = _strict.verify(route, "", "", scope.attempts)
+        if violation is None and run.scope is not None:  # a failed strict call may still have reached another model
+            violation = _strict.verify(route, "", "", run.scope.attempts)
         if violation is not None:
             reason = _strict.ROUTE_VIOLATED
             message = (
@@ -1224,17 +1069,11 @@ def _run(
                 "so the result was discarded and nothing was applied."
             )
             report.append(f"Warning: {message}")
-        _LOG.warning("relatedb dream run %s failed: %s", run_id, message)
-        try:
-            _record_run(
-                store,
-                props_for(
-                    "failed", proposals=every, rejected=rejected, failures=[message],
-                    extra={**answered, "error": message, "reason": reason},
-                ),
-            )
-        except Exception:
-            _LOG.warning("relatedb dream run %s: could not record the failure", run_id, exc_info=True)
+            answered = run.answered
+            if answered and not same_route(route.provider, route.model, answered["provider"], answered["model"]):
+                answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
+        run.fail(message, reason, proposals=every, rejected=rejected)
+        answered = run.answered
         return DreamResult(
             "failed", 1, message, run_id, dry_run, len(batch_ids), len(every), 0, len(rejected), [message],
             provider=answered.get("provider", route.provider), model=answered.get("model", route.model),
@@ -1259,80 +1098,6 @@ def _run(
         provider=answered["provider"], model=answered["model"], fell_back=fell_back,
         intended_model=route.model, report=report,
     )
-
-
-def _strict_refusal(route: SlotRoute) -> tuple[str, str] | None:
-    """Why a strict run must not start on ``route`` (reason, message), or None (ADR-0016)."""
-    if route.fallback_chain:
-        chain = ", ".join(f"provider {p}, model {m}" for p, m in route.fallback_chain)
-        return "fallback_configured", (
-            f"Dream Mode refused: dream_fallback is refuse, but auxiliary task {TASK_KEY!r} has a fallback_chain "
-            f"({chain}) that would receive the excerpts if the chosen model fails. Remove "
-            f"auxiliary.{TASK_KEY}.fallback_chain from the Hermes config.yaml, or set dream_fallback to allow."
-        )
-    guarantee = _strict.guarantee(route)
-    if guarantee.kind == _strict.NONE:
-        return "no_guarantee", (
-            f"Dream Mode refused: dream_fallback is refuse, but nothing prevents Hermes from falling back from "
-            f"auxiliary task {TASK_KEY!r} to the chat model: {guarantee.detail}. Set dream_fallback to allow to run "
-            "with fallback, or fix the cause above."
-        )
-    return None
-
-
-def pass_route(ctx: Any, strict: bool) -> tuple[SlotRoute | None, tuple[str | None, str] | None]:
-    """Read the route of the consolidation slot without a call and say whether a pass must refuse.
-
-    Returns ``(route, refusal)``: ``refusal`` is ``(reason or None, message)`` when the pass must not call
-    the model (ADR-0010, and with ``strict`` ADR-0016), else None. ``route`` is None only when it cannot be
-    resolved. Shared by the scoped pass and the pattern pass.
-    """
-    try:
-        route = resolve_route(ctx, TASK_KEY)
-    except RouteUnavailable as exc:
-        return None, (None, f"Dream Mode refused: cannot resolve the route of auxiliary task {TASK_KEY!r}: {exc}")
-    if route.refusal():
-        return route, (None, f"Dream Mode refused: {route.refusal()}. {HOW_TO_SET}")
-    if strict and (strict_refusal := _strict_refusal(route)) is not None:
-        return route, strict_refusal
-    return route, None
-
-
-def _bare_model(model: str) -> str:
-    return model.strip().lower().rsplit("/", 1)[-1]
-
-
-#: A provider's canonical id may add a release date or a tag to the requested model, nothing else.
-_CANONICAL_SUFFIX = re.compile(r"^(?:[-@](?:\d{4}-\d{2}-\d{2}|\d{8})|:[a-z0-9._-]+)$")
-
-
-def same_route(
-    intended_provider: str, intended_model: str, provider: str, model: str,
-    fallback_chain: Sequence[tuple[str, str]] = (),
-) -> bool:
-    """Whether the answer came from the chosen route rather than a Hermes fallback.
-
-    Hermes reports the provider of the route it used, but the model as the provider's
-    canonical id, which may add a vendor prefix, a release date or a tag
-    (``gpt-4o-mini`` answers as ``gpt-4o-mini-2024-07-18``). Such a variant of the
-    intended model on the intended provider is not a fallback, unless it is exactly a
-    configured fallback entry. Any other name, such as ``gpt-4o-mini`` for ``gpt-4o``,
-    is a fallback.
-    """
-    provider_key = provider.strip().lower()
-    if provider_key != intended_provider.strip().lower():
-        return False
-    want, got = _bare_model(intended_model), _bare_model(model)
-    if got == want:
-        return True
-    if any(p.strip().lower() == provider_key and _bare_model(m) == got for p, m in fallback_chain):
-        return False
-    return got.startswith(want) and bool(_CANONICAL_SUFFIX.match(got[len(want):]))
-
-
-def _text_or(value: Any, default: str) -> str:
-    text = "" if value is None else str(value).strip()
-    return text or default
 
 
 # -- inspection ----------------------------------------------------------------
@@ -1441,21 +1206,6 @@ def status(home: str | None = None, *, ctx: Any = None, db_path: str | os.PathLi
 # -- plugin entry point --------------------------------------------------------
 
 
-def _register_auxiliary_task(ctx: Any) -> None:
-    """Declare the model slot so ``ctx.llm`` may route the call; harmless to repeat."""
-    register_aux = getattr(ctx, "register_auxiliary_task", None)
-    if not callable(register_aux):
-        return
-    try:
-        register_aux(
-            TASK_KEY,
-            display_name="RelateDB Dream Mode",
-            description="Consolidates captured episodes into reviewed facts and profile proposals.",
-        )
-    except Exception:
-        _LOG.debug("relatedb: auxiliary task %s already registered", TASK_KEY, exc_info=True)
-
-
 def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None) -> None:
     """Register the auxiliary task and the idle task when ``dream`` is true.
 
@@ -1480,7 +1230,7 @@ def register(ctx: Any, provider: Any = None, *, embedder: Embedder | None = None
         _strict.register_hooks(ctx)
     if not config.dream:
         return
-    _register_auxiliary_task(ctx)
+    passes.register_auxiliary_task(ctx)
 
     def _idle(_run: Any) -> str:
         if not _current_config(provider).dream:

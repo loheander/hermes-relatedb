@@ -21,23 +21,21 @@ decision through the store's single writer with the revision checks of ADR-0012.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
 import tempfile
 import unicodedata
-import uuid
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from . import config as _config
 from . import llm_compat as _llm_compat
 from . import dream as _dream
+from . import passes as _passes
 from . import heldback as _heldback
-from . import strict as _strict
 from .embedder import Embedder, format_vector
 from .store import DECISION_SLOT_PREFIX, RelateStore, decision_slot
 
@@ -277,7 +275,7 @@ def approve_proposal(provider: Any, proposal_id: str) -> dict[str, Any]:
     append_user_md(provider.config.hermes_home, text)
     # The mirror is how an approved preference reaches ``prefetch`` in every scope (#42).
     provider.on_memory_write("add", "user", text)
-    approved_at = _dream._now()
+    approved_at = _passes.now()
     store.submit(
         lambda conn: conn.execute(
             "MATCH (p:ProfileProposal {id: $id}) SET p.status = 'approved', p.approvedAt = $at",
@@ -343,15 +341,11 @@ def _select_pending(store: RelateStore, limit: int) -> list[dict[str, Any]]:
     )
 
 
-def _stable_id(prefix: str, *parts: str) -> str:
-    return prefix + hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:16]
-
-
-def _assess_decision(conn: Any, slot: str, text: str, at: str, revision: int) -> tuple[str | None, str | None]:
+def assess_decision(conn: Any, slot: str, text: str, at: str, revision: int) -> tuple[str | None, str | None]:
     """``(rejection reason, id of an equal open fact)`` for one decision, reading the store as it is now."""
-    if _dream._slot_changed_since(conn, slot, revision):
+    if _passes.slot_changed_since(conn, slot, revision):
         return _dream.STALE_REVISION, None
-    open_facts = _dream._rows(
+    open_facts = _passes.rows(
         conn,
         "MATCH (f:Fact) WHERE f.slot = $slot AND f.closedAt IS NULL "
         "RETURN f.id AS id, f.text AS text, f.origin AS origin, f.validFrom AS valid_from",
@@ -379,86 +373,43 @@ def run_scoped_pass(
     config = provider.config
     store: RelateStore = provider.store
     embedder: Embedder = provider.embedder
-    _dream._register_auxiliary_task(ctx)
-    strict = config.dream_fallback == "refuse"
-    if strict:
-        _strict.register_hooks(ctx)
-    route, refusal = _dream.pass_route(ctx, strict)
-
-    started = _dream._now()
-    run_id = f"dr-{uuid.uuid4().hex[:12]}"
-    revision = store.revision()
-    batch_ids: list[str] = []
-    every: list[Any] = []
-    rejected: list[dict[str, Any]] = []
-    intended: dict[str, Any] = {"slot": _dream.TASK_KEY}
-    if route is not None:
-        intended.update(provider=route.provider, model=route.model)
-
-    def props_for(outcome: str, **kwargs: Any) -> dict[str, Any]:
-        return _dream._run_props(
-            run_id=run_id, started=started, mode=SCOPED_RUN_MODE, dry_run=dry_run, outcome=outcome, before=None,
-            after=None, episodes=batch_ids, proposals=kwargs.pop("proposals", every),
-            applied=kwargs.pop("applied", []), rejected=kwargs.pop("rejected", rejected),
-            failures=kwargs.pop("failures", []), extra={**intended, "revision": revision, **kwargs.pop("extra", {})},
-        )
+    strict = _passes.begin_pass(ctx, config)
+    route, refusal = _passes.pass_route(ctx, strict)
+    run = _passes.PassRun(
+        store, mode=SCOPED_RUN_MODE, dry_run=dry_run, route=route, revision=store.revision(), label="scoped pass"
+    )
+    run_id, rejected = run.run_id, run.rejected
 
     def result(outcome: str, message: str, **extra: Any) -> dict[str, Any]:
-        return {"outcome": outcome, "run_id": run_id, "applied": [], "rejected": rejected, "message": message, **extra}
+        return {"outcome": outcome, "run_id": run_id, "applied": [], "rejected": run.rejected, "message": message, **extra}
 
     if refusal is not None:
-        reason, message = refusal
-        _dream._record_run(
-            store, props_for("refused", failures=[message], extra={"error": message, "reason": reason})
-        )
+        reason, message = run.refuse(refusal)
         return result("refused", message, **({"reason": reason} if reason else {}))
     assert route is not None
     batch = _select_pending(store, config.dream_batch_size)
-    batch_ids = [row["id"] for row in batch]
+    batch_ids = run.batch_ids = [row["id"] for row in batch]
     if not batch:
-        _dream._record_run(store, props_for("skipped"))
+        run.record("skipped")
         return result("skipped", "No new episodes to process.")
 
-    kwargs: dict[str, Any] = dict(
-        instructions=SCOPED_INSTRUCTIONS,
-        input=_llm_compat.text_blocks({"id": row["id"], "text": row["text"]} for row in batch),
-        json_schema=SCOPED_SCHEMA,
-        schema_name=SCOPED_SCHEMA_NAME,
-        purpose="relatedb dream scoped decisions",
-        task=_dream.TASK_KEY,
-    )
-    if timeout is not None:
-        kwargs["timeout"] = timeout
-    answered: dict[str, Any] = {}
-    scope: _strict.DreamScope | None = None
     try:
-        with _strict.dream_scope(route) if strict else nullcontext(None) as scope:
-            answer = _llm_compat.get_llm(ctx).complete_structured(**kwargs)
-        provider_name = _dream._text_or(getattr(answer, "provider", None), route.provider)
-        model_name = _dream._text_or(getattr(answer, "model", None), route.model)
-        answered = {"provider": provider_name, "model": model_name}
-        if scope is not None:
-            violation = _strict.verify(route, provider_name, model_name, scope.attempts)
-            if violation is not None:
-                raise _strict.RouteViolation(violation)
-        if not _dream.same_route(route.provider, route.model, provider_name, model_name, route.fallback_chain):
-            answered.update(fellBack=True, intendedProvider=route.provider, intendedModel=route.model)
-        every, decisions, preferences, rejected = validate_observations(getattr(answer, "parsed", None))
+        answer = run.answer(
+            strict,
+            lambda: _passes.complete(
+                ctx, timeout=timeout, instructions=SCOPED_INSTRUCTIONS,
+                input=_llm_compat.text_blocks({"id": row["id"], "text": row["text"]} for row in batch),
+                json_schema=SCOPED_SCHEMA, schema_name=SCOPED_SCHEMA_NAME, purpose="relatedb dream scoped decisions",
+            ),
+        )
+        run.every, decisions, preferences, run.rejected = validate_observations(getattr(answer, "parsed", None))
         applied, rejected, held_back, held = _publish(
-            store, provider, props_for=props_for, batch=batch, revision=revision,
-            decisions=decisions, preferences=preferences, rejected=rejected, answered=answered, every=every,
-            embedder=embedder, dry_run=dry_run,
+            store, provider, props_for=run.props_for, batch=batch, revision=run.extra["revision"],
+            decisions=decisions, preferences=preferences, rejected=run.rejected, answered=run.answered,
+            every=run.every, embedder=embedder, dry_run=dry_run,
         )
     except Exception as exc:  # BaseException (a killed process) must propagate unrecorded
-        message = f"{type(exc).__name__}: {exc}"
-        reason = _strict.ROUTE_VIOLATED if isinstance(exc, _strict.RouteViolation) else None
-        _LOG.warning("relatedb dream scoped pass %s failed: %s", run_id, message)
-        try:
-            _dream._record_run(
-                store, props_for("failed", failures=[message], extra={**answered, "error": message, "reason": reason})
-            )
-        except Exception:
-            _LOG.warning("relatedb dream scoped pass %s: could not record the failure", run_id, exc_info=True)
+        message, reason = run.fail_exception(exc)
         return result("failed", message, **({"reason": reason} if reason else {}))
     done = f"Dry run: read {len(batch_ids)} episodes, wrote nothing." if dry_run else f"Processed {len(batch_ids)} episodes."
     if held_back:
@@ -518,7 +469,7 @@ def _publish(
         {
             **d,
             "slot": decision_slot(d["scope"], d["topic"]),
-            "id": _stable_id("f-dr-", decision_slot(d["scope"], d["topic"]), normalise_text(d["text"]), newest["id"]),
+            "id": _passes.stable_id("f-dr-", decision_slot(d["scope"], d["topic"]), normalise_text(d["text"]), newest["id"]),
             "vec": format_vector(embedder.embed_one(d["text"]), expected_dim=embedder.dim),
         }
         for d in decisions
@@ -537,7 +488,7 @@ def _publish(
         held_items[:] = _hold_back(conn, to_hold, batch, run_id=props["id"], source=newest, dry_run=dry_run)
         plans: list[tuple[dict[str, Any], str | None]] = []
         for d in prepared:
-            reason, equal = _assess_decision(conn, d["slot"], d["text"], at, revision)
+            reason, equal = assess_decision(conn, d["slot"], d["text"], at, revision)
             if reason is not None:
                 final_rejected.append(
                     {"reason": reason, "proposal": {"scope": d["scope"], "kind": "decision", "topic": d["topic"], "text": d["text"]}}
@@ -548,7 +499,7 @@ def _publish(
                 plans.append((d, equal))
         known_proposals = {
             normalise_text(r["text"])
-            for r in _dream._rows(
+            for r in _passes.rows(
                 conn, "MATCH (p:ProfileProposal) WHERE p.target = $t RETURN p.text AS text", t=USER_MD_TARGET
             )
         }
@@ -565,7 +516,7 @@ def _publish(
                 equal = next(
                     (
                         r["id"]
-                        for r in _dream._rows(
+                        for r in _passes.rows(
                             conn,
                             "MATCH (f:Fact)-[:FROM]->(ep:Episode) WHERE f.slot = $slot AND f.origin = 'dream' "
                             "AND ep.id IN $eps RETURN f.id AS id, f.text AS text",
@@ -594,7 +545,7 @@ def _publish(
             if norm in in_user_md or norm in known_proposals:
                 applied.append({**public, "result": "unchanged"})
                 continue
-            proposal_id = _stable_id("up-", norm)
+            proposal_id = _passes.stable_id("up-", norm)
             if dry_run:
                 known_proposals.add(norm)
                 applied.append({**public, "proposal_id": proposal_id, "result": "would_create"})
@@ -617,8 +568,8 @@ def _publish(
         props["rejected"] = json.dumps(final_rejected)
         if strict_provenance:
             props["heldBack"] = json.dumps(held_items)
-        props["finishedAt"] = _dream._now()
-        _dream._write_run_op(props, processed)(conn)
+        props["finishedAt"] = _passes.now()
+        _passes.write_run_op(props, processed)(conn)
         for fact_id in created:
             conn.execute(
                 "MATCH (f:Fact {id: $fid}), (r:DreamRun {id: $rid}) MERGE (f)-[:PROPOSED_BY]->(r)",
@@ -630,8 +581,7 @@ def _publish(
                 {"pid": proposal_id, "rid": props["id"]},
             )
 
-    with store.transaction():
-        store.submit(_op)
+    store.publish(_op)
     return list(applied), list(final_rejected), bool(held_back), list(held_items)
 
 
@@ -651,7 +601,7 @@ def _hold_back(
         slot = decision_slot(d["scope"], d["topic"])
         if any(
             r["norm"] == norm
-            for r in _dream._rows(
+            for r in _passes.rows(
                 conn,
                 "MATCH (h:HeldBack) WHERE h.slot = $slot AND h.sourceEpisode IN $eps RETURN h.normText AS norm",
                 slot=slot, eps=batch_ids,
@@ -662,7 +612,7 @@ def _hold_back(
         props: dict[str, Any] = {
             "text": d["text"], "normText": norm, "scope": d["scope"], "topic": d["topic"], "slot": slot,
             "reason": _heldback.SCOPE_UNVERIFIED, "cause": d["cause"], "status": _heldback.PENDING,
-            "sourceEpisode": source["id"], "at": source["at"], "createdAt": _dream._now(), "runId": run_id,
+            "sourceEpisode": source["id"], "at": source["at"], "createdAt": _passes.now(), "runId": run_id,
         }
         if source.get("project") is not None:
             props["sourceProject"] = source["project"]

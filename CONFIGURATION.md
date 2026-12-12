@@ -35,6 +35,7 @@ memory:
     dream_context_chars: 2000
     dream_patterns: false
     dream_strict_provenance: false
+    dream_mask_secrets: true
     dream_pattern_min_episodes: 3
     dream_pattern_share: 0.15
     # project: project-a        # no default: a session has no project
@@ -65,6 +66,7 @@ An invalid value raises an error that names the setting, instead of silently fal
 | [`dream_fallback`](#dream_fallback) | `allow` | `RELATEDB_DREAM_FALLBACK` | Dream Mode |
 | [`dream_context_chars`](#dream_context_chars) | `2000` | `RELATEDB_DREAM_CONTEXT_CHARS` | Dream Mode |
 | [`dream_patterns`](#dream_patterns) | `false` | `RELATEDB_DREAM_PATTERNS` | Dream Mode |
+| [`dream_mask_secrets`](#dream_mask_secrets) | `true` | `RELATEDB_DREAM_MASK_SECRETS` | Dream Mode |
 | [`dream_strict_provenance`](#dream_strict_provenance) | `false` | `RELATEDB_DREAM_STRICT_PROVENANCE` | Dream Mode |
 | [`dream_pattern_min_episodes`](#dream_pattern_min_episodes) | `3` | `RELATEDB_DREAM_PATTERN_MIN_EPISODES` | Dream Mode |
 | [`dream_pattern_share`](#dream_pattern_share) | `0.15` | `RELATEDB_DREAM_PATTERN_SHARE` | Dream Mode |
@@ -232,6 +234,10 @@ The most characters (Unicode code points) of the maintained Dream context per sc
 ### `project`
 
 The project scope of this profile's sessions. A short name without `/`. Dream Mode decisions are stored in `dream/<scope>/<topic>` and recalled only in their own project; a session with no project sees no project decision, and an approved personal preference (`USER.md`) in every scope. The scope comes only from explicit configuration: the `project=` argument a caller passes to `initialize`, otherwise this setting. Hermes' `agent_workspace` is never used. A decision the model proposes with no project is rejected (`scope_missing`) and recorded in the run history. By default the project the model names is trusted; [`dream_strict_provenance`](#dream_strict_provenance) checks it against the episode's project. A command to move a decision between scopes is a follow-up (ADR-0013).
+
+### `dream_mask_secrets`
+
+On by default (ADR-0020). Before any Dream Mode model call, the `text` of each episode, observation or fact in the input is scanned for common secret formats and the match is replaced with `[MASKED]` in the copy sent to the model: private key blocks, JSON web tokens, well-known key prefixes (`sk-`, `ghp_`, `github_pat_`, `xox*-`, `glpat-`, `hf_`, `AKIA`, `AIza`, Stripe keys), `Bearer` tokens, and the value of a `password`, `secret`, `token`, `api_key` or similar assignment. Stored episodes are never changed. Each `DreamRun` records `maskedItems`, the number of input items in which something was masked (`0` when masking is off). Masking covers known formats and is no guarantee. Set it to `false` only when the consolidation model is fully trusted.
 
 ### `dream_strict_provenance`
 

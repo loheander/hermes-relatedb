@@ -1364,6 +1364,15 @@ class RelateDBMemoryProvider(_Base):
                 "type": "boolean",
             },
             {
+                "key": "dream_mask_secrets",
+                "description": (
+                    "Mask common secret formats (API keys, bearer tokens, private keys, password assignments) in the "
+                    "episode text sent to the Dream Mode model; stored episodes are unchanged"
+                ),
+                "default": _config.DEFAULT_DREAM_MASK_SECRETS,
+                "type": "boolean",
+            },
+            {
                 "key": "dream_pattern_min_episodes",
                 "description": "Fewest distinct original episodes that must support a pattern",
                 "default": _config.DEFAULT_DREAM_PATTERN_MIN_EPISODES,

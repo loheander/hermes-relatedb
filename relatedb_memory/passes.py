@@ -31,6 +31,7 @@ from typing import Any
 
 from . import llm_compat as _llm_compat
 from . import strict as _strict
+from .redact import mask_items
 from .route import HOW_TO_SET, RouteUnavailable, SlotRoute, resolve_route
 from .store import RelateStore
 
@@ -281,8 +282,11 @@ class PassRun:
         revision: int | None = None,
         extra: Mapping[str, Any] | None = None,
         label: str = "pass",
+        mask: bool = True,
     ) -> None:
         self.store = store
+        self.mask = mask
+        self.masked = 0
         self.mode = mode
         self.dry_run = dry_run
         self.route = route
@@ -303,6 +307,19 @@ class PassRun:
         if revision is not None:
             self.extra["revision"] = revision
         self.extra.update(extra or {})
+
+    def blocks(self, items: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+        """The model input for ``items``: one text block each, with secrets masked unless masking is off (ADR-0020).
+
+        Stored items are never changed. The count of items that had a secret is added to the run's
+        ``maskedItems`` (always recorded, 0 when masking is off).
+        """
+        masked_items = list(items)
+        if self.mask:
+            masked_items, n = mask_items(masked_items)
+            self.masked += n
+        self.extra["maskedItems"] = self.masked
+        return _llm_compat.text_blocks(masked_items)
 
     def props_for(self, outcome: str, **kwargs: Any) -> dict[str, Any]:
         """The run record for ``outcome``; ``episodes``, ``proposals``, ``applied``, ``rejected``,

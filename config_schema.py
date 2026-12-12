@@ -192,6 +192,18 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             group="Dream Mode",
         ),
         ProviderField(
+            key="dream_mask_secrets",
+            label="Mask secrets sent to the Dream model",
+            kind=KIND_BOOL,
+            default="true",
+            description=(
+                "Replace common secret formats (API keys, bearer tokens, private keys, password assignments) with "
+                "[MASKED] in the episode text sent to the consolidation model. Stored episodes are unchanged. "
+                "On by default; turn off only when the model is fully trusted."
+            ),
+            group="Dream Mode",
+        ),
+        ProviderField(
             key="dream_pattern_min_episodes",
             label="Pattern minimum episodes",
             kind=KIND_NUMBER,

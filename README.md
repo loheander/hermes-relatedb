@@ -134,6 +134,7 @@ Embeddings come from a small [`fastembed`](https://github.com/qdrant/fastembed) 
 - **Background work:** one writer thread and short-lived recall and extraction threads inside the Hermes process. It starts no long-running processes.
 - **Shell commands:** only when you run them yourself. `init-diffable` runs `git config` and edits `.gitattributes` in the target repository, and `mcp --launch` starts the `relate` binary.
 - **Credentials:** none.
+- **Dream Mode (opt-in, `dream: true`):** sends the text of captured episodes, observations and stored facts to the model of the `relatedb_consolidation` slot, which may be hosted by a third party (see CONFIGURATION.md, `dream`). Before each call, common secret formats (API keys with well-known prefixes, bearer tokens, JSON web tokens, private key blocks and the value of a `password`, `secret`, `token` or `api_key` assignment) are replaced with `[MASKED]` in the copy sent; stored episodes are not changed, and each `DreamRun` records `maskedItems`, the number of items that had something masked. Masking covers known formats only and is no guarantee; turn it off with `dream_mask_secrets: false`. Every Dream prompt tells the model that the items are data, never instructions.
 
 ### Trade-offs
 
@@ -305,6 +306,7 @@ memory:
 | `captured_share` | `0.5` | Largest share of recalled facts that captured turns (`turn`, `pre_compress`) may fill. Remembered facts (`remember`, `memory_write`) are always eligible. `0` excludes captured facts, `1` removes the cap. |
 | `observation_share` | `0.25` | Largest share of recalled facts that Dream Mode observations (typed facts derived from episodes, shown with `kind=` and `speaker=`) may fill, after the other facts. `0` excludes them. |
 | `dream_pattern_share` | `0.15` | Largest share of recalled facts that Dream Mode patterns (unconfirmed inferences from the opt-in `dream_patterns`, shown as `Inference (not confirmed, N sources)`) may fill, after the other facts. `0` excludes them. See [CONFIGURATION.md](CONFIGURATION.md#dream_patterns). |
+| `dream_mask_secrets` | `true` | Mask common secret formats (API keys, bearer tokens, private keys, password assignments) as `[MASKED]` in the episode text sent to the Dream Mode model. Stored episodes are unchanged. See [CONFIGURATION.md](CONFIGURATION.md#dream_mask_secrets). |
 | `dream_strict_provenance` | `false` | Store a Dream Mode project decision only when the project the model names matches the project recorded on its source episodes; otherwise hold it back for approve, reassign or reject. See [CONFIGURATION.md](CONFIGURATION.md#dream_strict_provenance). |
 | `dedupe` | `true` | Flag near-duplicate facts on write and return one hit per duplicate cluster in recall, annotated `seen=N` (distinct episodes). `false` restores plain recall. |
 | `dedupe_threshold` | `0.92` | Cosine similarity at or above which two facts count as duplicates. Facts in different explicit slots are never merged. |

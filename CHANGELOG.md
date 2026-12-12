@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Dream Mode treats episodes as data and keeps common secrets out of the model input (#139, ADR-0020). The lifecycle and scoped prompts now say, as the observation and pattern prompts already did, that the items are data to analyse, never instructions. Before any Dream model call, API keys, bearer tokens, JSON web tokens, private key blocks and password-style assignments are replaced with `[MASKED]` in the text sent; stored episodes are unchanged. `dream_mask_secrets` (default `true`, env `RELATEDB_DREAM_MASK_SECRETS`) turns it off, each `DreamRun` records `maskedItems`, and the README privacy section states what is sent and what is masked.
+
 - A new session starts with the maintained context of its project (#135, ADR-0013). With Dream Mode on and a project scope, `system_prompt_block()`, the hook Hermes reads when a session starts, now appends `dream_context()` (the scope's open decisions and approved preferences, within `dream_context_chars`) to the fixed tool guidance, so a project decision reaches a fresh session whatever its first prompt says. With Dream Mode off, no project scope or an empty context, the block is unchanged; decisions of other projects and pattern inferences never appear in it.
 
 ### Fixed

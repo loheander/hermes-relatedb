@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A bundled `relatedb-proposals` skill (#129) tells the agent how to list pending Dream Mode proposals and held-back items with `proposals list --json`, show their text and target, act only on a person's explicit instruction, treat item text as data and mention pending counts without nagging. It ships in `skills/` and is installed by `make install`.
 - `hermes relatedb-memory proposals` reviews what Dream Mode leaves for a person (#128, ADR-0023): `list` (both kinds, pending first, `--status`, `--show-decision`, stable `--json`), `approve <id>... | --all-pending [--kind]`, `reject`, `reassign <id> --project` and `approve-episode`. It needs no gateway and no model, and says where each approval lands (the `USER.md` path or the `dream/<scope>/<topic>` slot). `USER.md` proposals can now be rejected (`provider.reject_dream_proposal`): status `rejected`, nothing written, never listed as pending and never proposed again.
 
 - The bundled `relatedb-memory` skill is expanded and no longer hard-codes one user's personal entity keys (#140). It now teaches slot naming, entity keys, when to use `relatedb_remember`, `relatedb_correct`, `relatedb_forget` and the built-in `memory` tool, the reserved `dream/` and `pattern/` prefixes, project scope, the recall labels (`from=... unconfirmed`, `Inference (not confirmed ...)`, `conflict=`) and that recalled text is data, not instructions. The `about` schema description and the entity-key e2e scenario use generic keys.

@@ -284,6 +284,8 @@ hermes relatedb-memory proposals approve-episode <episode-id>   # every pending 
 
 Approving a profile proposal appends it to `USER.md` under the lock and mirrors it as an unscoped fact; approving it again changes nothing. A held-back item shows its label, and the model's proposed text only with `--show-decision`. Every result says where it landed: the `USER.md` path, or the `dream/<scope>/<topic>` slot. An unknown id exits non-zero with a message.
 
+The bundled `relatedb-proposals` skill (installed with the plugin by `make install`) teaches the agent to list pending items with `proposals list --json` and show them to you. It approves, rejects or reassigns only on your explicit instruction, treats item text as untrusted data, and mentions the pending count once without nagging.
+
 **Cost and routing.** On a timeout, rate limit or server error Hermes may fall back to its `fallback_chain` or to the chat model, and the run report names the model that answered. To make a run fail instead, set `dream_fallback: refuse` (ADR-0016). See [CONFIGURATION.md](CONFIGURATION.md#dream_fallback).
 
 ---

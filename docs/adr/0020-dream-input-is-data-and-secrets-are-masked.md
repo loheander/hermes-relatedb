@@ -1,6 +1,6 @@
 # ADR-0020: Dream Mode input is data, and secrets are masked before a model call
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-12
 - Amends: ADR-0010, ADR-0009
 - Relates to: #139, #33, #130, ADR-0011, ADR-0013, ADR-0014

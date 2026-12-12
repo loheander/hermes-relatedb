@@ -260,7 +260,8 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "relatedb_cypher",
             "description": (
-                "Execute a read-only Cypher query against the RelateDB memory graph. This is an "
+                "Execute a read-only Cypher query against the RelateDB memory graph, on a connection "
+                "that cannot write. This is an "
                 "unscoped admin tool: it is not filtered by project scope and can read every "
                 "project's decisions and patterns. Use relatedb_recall, relatedb_as_of or "
                 "relatedb_provenance for scope-filtered reads."
@@ -1226,7 +1227,7 @@ class RelateDBMemoryProvider(_Base):
             raise _ToolArgError("Argument 'params' must be an object")
         try:
             _validate_read_only_cypher(query)
-            rows = store.run(query, **params)
+            rows = store.run_read_only(query, **params)
         except Exception as exc:
             return json.dumps({"error": str(exc)})
         return json.dumps({"rows": rows}, default=str)

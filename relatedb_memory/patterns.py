@@ -36,7 +36,6 @@ from typing import Any
 from . import config as _config
 from . import dream as _dream
 from . import passes as _passes
-from . import llm_compat as _llm_compat
 from .embedder import Embedder, format_vector
 from .schema import DELIBERATE_ORIGINS
 from .scoped import normalise_text, normalise_topic
@@ -429,7 +428,8 @@ def run_pattern_pass(
     revision = store.revision()
     route, refusal = _passes.pass_route(ctx, strict)
     run = _passes.PassRun(
-        store, mode=PATTERN_RUN_MODE, dry_run=dry_run, route=route, revision=revision, label="pattern pass"
+        store, mode=PATTERN_RUN_MODE, dry_run=dry_run, route=route, revision=revision, label="pattern pass",
+        mask=config.dream_mask_secrets,
     )
     run_id = run.run_id
 
@@ -456,7 +456,7 @@ def run_pattern_pass(
         answer = run.answer(
             strict,
             lambda: _passes.complete(
-                ctx, timeout=timeout, instructions=PATTERN_INSTRUCTIONS, input=_llm_compat.text_blocks(items),
+                ctx, timeout=timeout, instructions=PATTERN_INSTRUCTIONS, input=run.blocks(items),
                 json_schema=PATTERN_SCHEMA, schema_name=PATTERN_SCHEMA_NAME, purpose="relatedb dream patterns",
             ),
         )

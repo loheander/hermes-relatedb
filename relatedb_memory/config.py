@@ -47,6 +47,8 @@ DEFAULT_DREAM_CONTEXT_CHARS = 2000
 DEFAULT_DREAM_PATTERNS = False
 #: Strict provenance for project decisions (ADR-0018) is opt-in; off keeps ADR-0013 exactly.
 DEFAULT_DREAM_STRICT_PROVENANCE = False
+#: ADR-0020: mask common secret formats in the text sent to the consolidation model.
+DEFAULT_DREAM_MASK_SECRETS = True
 DEFAULT_DREAM_MAINTENANCE_STEP = True  # ADR-0017: each maintenance step is on unless switched off
 #: Fewest distinct original episodes that support a pattern.
 DEFAULT_DREAM_PATTERN_MIN_EPISODES = 3
@@ -77,6 +79,7 @@ ENV_VARS = {
     "dream_context_chars": "RELATEDB_DREAM_CONTEXT_CHARS",
     "dream_patterns": "RELATEDB_DREAM_PATTERNS",
     "dream_strict_provenance": "RELATEDB_DREAM_STRICT_PROVENANCE",
+    "dream_mask_secrets": "RELATEDB_DREAM_MASK_SECRETS",
     "dream_pattern_min_episodes": "RELATEDB_DREAM_PATTERN_MIN_EPISODES",
     "dream_maintenance_observations": "RELATEDB_DREAM_MAINTENANCE_OBSERVATIONS",
     "dream_maintenance_corrections": "RELATEDB_DREAM_MAINTENANCE_CORRECTIONS",
@@ -112,6 +115,7 @@ class RelateDBConfig:
     dream_context_chars: int = DEFAULT_DREAM_CONTEXT_CHARS
     dream_patterns: bool = DEFAULT_DREAM_PATTERNS
     dream_strict_provenance: bool = DEFAULT_DREAM_STRICT_PROVENANCE
+    dream_mask_secrets: bool = DEFAULT_DREAM_MASK_SECRETS
     dream_pattern_min_episodes: int = DEFAULT_DREAM_PATTERN_MIN_EPISODES
     dream_pattern_share: float = DEFAULT_DREAM_PATTERN_SHARE
     #: Per-step switches of the maintenance task (ADR-0017): ``dream.maintenance.<step>``.
@@ -306,6 +310,7 @@ def resolve_config(
     context_raw = pick("dream_context_chars")
     patterns_raw = pick("dream_patterns")
     strict_raw = pick("dream_strict_provenance")
+    mask_raw = pick("dream_mask_secrets")
     pattern_min_raw = pick("dream_pattern_min_episodes")
     pattern_share_raw = pick("dream_pattern_share")
     project_raw = pick("project")
@@ -370,6 +375,7 @@ def resolve_config(
             if strict_raw is None
             else _parse_bool(strict_raw, "dream_strict_provenance")
         ),
+        dream_mask_secrets=DEFAULT_DREAM_MASK_SECRETS if mask_raw is None else _parse_bool(mask_raw, "dream_mask_secrets"),
         dream_pattern_min_episodes=(
             DEFAULT_DREAM_PATTERN_MIN_EPISODES
             if pattern_min_raw is None
@@ -418,6 +424,7 @@ _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
     "dream_context_chars": lambda v, k: _parse_top_k(v, k),
     "dream_patterns": _parse_bool,
     "dream_strict_provenance": _parse_bool,
+    "dream_mask_secrets": _parse_bool,
     "dream_pattern_min_episodes": lambda v, k: _parse_top_k(v, k),
     "dream_pattern_share": lambda v, k: _parse_share(v, k),
     "dream_maintenance_observations": _parse_bool,

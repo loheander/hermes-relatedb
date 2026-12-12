@@ -154,7 +154,7 @@ def test_provider_uses_query_embeddings_for_recall_and_passage_for_writes(tmp_pa
         assert calls == [("embed_query", "what coffee does user like?")]
 
         calls.clear()
-        provider.sync_turn("I prefer pour-over now", "Noted.")
+        provider.sync_turn("I prefer pour-over coffee now", "Noted.")
         provider.shutdown()
         assert any(kind == "embed_one" for kind, _ in calls)
         assert not any(kind == "embed_query" for kind, _ in calls)

@@ -31,7 +31,7 @@ Feature: Turn sync, memory-write mirroring, and pre-compression hooks
     When on_pre_compress runs on messages about to be truncated
     Then a "pre_compress" episode is recorded for "s-old"
     When on_session_switch switches to "s-new" with reset=True
-    And a primary turn completes with user "Working on RelateDB" and assistant "Got it."
+    And a primary turn completes with user "Working on RelateDB memory" and assistant "Got it."
     Then the new episode is linked to session "s-new"
 
   Scenario: Delegation observation records parent-side delegation episode

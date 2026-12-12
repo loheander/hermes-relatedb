@@ -210,6 +210,38 @@ def _cmd_dedupe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prune(args: argparse.Namespace) -> int:
+    import dataclasses
+
+    from relatedb_memory import capture
+    from relatedb_memory.config import resolve_config
+    from relatedb_memory.schema import get_vector_index_dim
+    from relatedb_memory.storage import connect_read_only
+    from relatedb_memory.store import RelateStore
+
+    store_path = _resolve_store_path(args.path)
+    home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    config = resolve_config(home)
+
+    conn = connect_read_only(store_path)
+    try:
+        dim = get_vector_index_dim(conn)
+        if args.dry_run:
+            # Read-only connection: a dry run cannot write.
+            plan = capture.plan_prune(lambda q, **p: list(conn.execute(q, p)), config)
+            result = {"dry_run": True, "facts": plan, "counts": capture.summarise(plan), "closed": 0}
+    finally:
+        conn.close()
+    if not args.dry_run:
+        if dim is None:
+            print(json.dumps({"error": f"No fact embedding index in {store_path}"}), file=sys.stderr)
+            return 1
+        with RelateStore.open(dataclasses.replace(config, db_path=store_path), embedding_dim=dim) as store:
+            result = capture.prune(store, config)
+    print(json.dumps({"path": str(store_path), **result}))
+    return 0
+
+
 def _cmd_mcp(args: argparse.Namespace) -> int:
     store_path = _resolve_store_path(args.path)
     cmd_args = ["serve", "--mcp", "stdio", "--database", str(store_path)]
@@ -677,6 +709,13 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     p_dedupe.add_argument("--threshold", type=float, default=None, help="Cosine threshold (default: dedupe_threshold)")
     p_dedupe.add_argument("--dry-run", action="store_true", help="List proposed links and write nothing")
     p_dedupe.set_defaults(_handler=_cmd_dedupe)
+
+    p_prune = subparser.add_parser(
+        "prune", help="Close captured facts that are old, over the cap or promoted by Dream; history is kept"
+    )
+    p_prune.add_argument("--path", default=None, help="Store path override")
+    p_prune.add_argument("--dry-run", action="store_true", help="List the facts that would be closed and write nothing")
+    p_prune.set_defaults(_handler=_cmd_prune)
 
     p_mcp = subparser.add_parser("mcp", help="Output or launch Relate stdio MCP sidecar configuration")
     p_mcp.add_argument("--path", default=None, help="Store path override")

@@ -337,7 +337,7 @@ def capture_and_recall(world):
     provider = RelateDBMemoryProvider()
     provider.initialize("s-off", hermes_home=str(world.home), embedder=world.embedder)
     world.provider = provider
-    provider.sync_turn("I like green tea", "Noted", agent_context="primary")
+    provider.sync_turn("I like green tea a lot, honestly", "Noted", agent_context="primary")
     provider.flush_sync(timeout=5.0)
     provider.queue_prefetch("What tea do I like?")
     provider.flush_prefetch(timeout=5.0)

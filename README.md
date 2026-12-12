@@ -203,9 +203,10 @@ hermes plugins remove relatedb-memory   # the memory store under your profile is
 You normally do nothing. Once active, the plugin works in the background:
 
 - **Before each turn** it recalls the most relevant current facts and adds them to the agent's context.
-- **After each turn** it extracts new facts from the conversation (turn off with `auto_extract: false`).
+- **After each turn** it captures the turn as an episode and stores what the user said as a captured fact (turn off with `auto_extract: false`). Capture records what was said; it does not extract meaning, and Dream Mode derives typed facts from the episodes. Trivial turns ("thanks"), slash commands, turns whose user text is shorter than `capture_min_chars` (20) and exact repeats within a session are skipped.
+- **Old captured facts are closed, never deleted.** Facts older than `capture_ttl_days` (30), beyond the `capture_max_open` newest (2,000) or already promoted by Dream are closed once a day when a session starts, so history and `relatedb_as_of` still show them. Run `hermes relatedb-memory prune --dry-run` to list what would close.
 - **When Hermes writes built-in memory** (`MEMORY.md`/`USER.md`), the write is mirrored into the graph, one fact per entry. If you installed an earlier version, its mirrored `USER.md`/`MEMORY.md` facts were closed wrongly: re-add the entries that exist now (for example with `relatedb_remember`) and leave the history as it is.
-- **Before Hermes compresses context**, the messages about to be summarised are saved as an episode, so nothing is lost.
+- **Before Hermes compresses context**, the messages about to be summarised are saved as an episode, and each user message of the range that passes the capture rules becomes a captured fact.
 
 The agent also gets these tools, and the bundled `relatedb-memory` skill teaches it how to use them:
 
@@ -303,6 +304,10 @@ memory:
     embedding_model: BAAI/bge-small-en-v1.5
     prefetch_top_k: 8
     auto_extract: true
+    capture_min_chars: 20
+    capture_ttl_days: 30
+    capture_close_on_promotion: true
+    capture_max_open: 2000
     captured_share: 0.5
     observation_share: 0.25
     dedupe: true
@@ -316,7 +321,11 @@ memory:
 | `db_path` | `memory/` (`memory.rl` for `rl`) | Where the store lives. A directory for `parquet`/`json`, a `.rl` file for `rl`. |
 | `embedding_model` | `BAAI/bge-small-en-v1.5` | Any `fastembed` model. Keep the same dimension for an existing store. |
 | `prefetch_top_k` | `8` | How many facts are added to context before each turn. |
-| `auto_extract` | `true` | Extract facts from conversation turns automatically. |
+| `auto_extract` | `true` | Capture conversation turns automatically, as episodes and captured facts. |
+| `capture_min_chars` | `20` | Turns whose user text is shorter than this are not captured. Trivial turns and slash commands are never captured. `0` turns the length rule off. |
+| `capture_ttl_days` | `30` | Close captured facts older than this many days; history is kept. `0` never closes by age. |
+| `capture_close_on_promotion` | `true` | Close a captured fact once Dream has derived a fact from its episode. Applies with Dream Mode on. |
+| `capture_max_open` | `2000` | Keep at most this many captured facts open; the oldest are closed first. `0` turns the cap off. |
 | `captured_share` | `0.5` | Largest share of recalled facts that captured turns (`turn`, `pre_compress`) may fill. Remembered facts (`remember`, `memory_write`) are always eligible. `0` excludes captured facts, `1` removes the cap. |
 | `observation_share` | `0.25` | Largest share of recalled facts that Dream Mode observations (typed facts derived from episodes, shown with `kind=` and `speaker=`) may fill, after the other facts. `0` excludes them. |
 | `dream_pattern_share` | `0.15` | Largest share of recalled facts that Dream Mode patterns (unconfirmed inferences from the opt-in `dream_patterns`, shown as `Inference (not confirmed, N sources)`) may fill, after the other facts. `0` excludes them. See [CONFIGURATION.md](CONFIGURATION.md#dream_patterns). |
@@ -326,9 +335,11 @@ memory:
 | `dedupe_threshold` | `0.92` | Cosine similarity at or above which two facts count as duplicates. Facts in different explicit slots are never merged. |
 | `mirror_builtin_memory` | `true` | Mirror writes made with Hermes's built-in `memory` tool (`USER.md`, `MEMORY.md`) into the graph, one fact per entry. This mirror is how relatedb sees what the model chose to remember with that tool, and it keeps history and `relatedb_as_of` for those entries, at the cost of a second copy of what Hermes already injects into every session. `false` makes `on_memory_write` skip those writes, so relatedb no longer sees them and `relatedb_remember` is the only explicit write path. Facts already mirrored stay in the store and in recall until forgotten. Re-enabling later mirrors only new writes, so re-add entries you want in the graph. |
 
-Each key can be overridden with an environment variable: `RELATEDB_SNAPSHOT_FORMAT`, `RELATEDB_DB_PATH`, `RELATEDB_EMBEDDING_MODEL`, `RELATEDB_PREFETCH_TOP_K`, `RELATEDB_AUTO_EXTRACT`, `RELATEDB_CAPTURED_SHARE`, `RELATEDB_OBSERVATION_SHARE`, `RELATEDB_DEDUPE`, `RELATEDB_DEDUPE_THRESHOLD`, `RELATEDB_MIRROR_BUILTIN_MEMORY`. Environment variables take precedence over `config.yaml`. Each Hermes profile has its own store and settings.
+Each key can be overridden with an environment variable: `RELATEDB_SNAPSHOT_FORMAT`, `RELATEDB_DB_PATH`, `RELATEDB_EMBEDDING_MODEL`, `RELATEDB_PREFETCH_TOP_K`, `RELATEDB_AUTO_EXTRACT`, `RELATEDB_CAPTURE_MIN_CHARS`, `RELATEDB_CAPTURE_TTL_DAYS`, `RELATEDB_CAPTURE_CLOSE_ON_PROMOTION`, `RELATEDB_CAPTURE_MAX_OPEN`, `RELATEDB_CAPTURED_SHARE`, `RELATEDB_OBSERVATION_SHARE`, `RELATEDB_DEDUPE`, `RELATEDB_DEDUPE_THRESHOLD`, `RELATEDB_MIRROR_BUILTIN_MEMORY`. Environment variables take precedence over `config.yaml`. Each Hermes profile has its own store and settings.
 
 To link duplicates in a store that existed before, run `hermes relatedb-memory dedupe`; add `--dry-run` to list the proposed links (fact ids and scores) without writing. The pass is idempotent.
+
+To prune captured facts now rather than at the next session start, run `hermes relatedb-memory prune`; add `--dry-run` to list the facts that would be closed, each with its reason (`age`, `promoted` or `cap`), and write nothing. Pruning needs no Dream Mode.
 
 ### Keeping memory in git
 

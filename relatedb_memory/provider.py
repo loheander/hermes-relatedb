@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import capture as _capture
 from . import config as _config
 from .embedder import Embedder, get_embedder
 from .schema import CAPTURED_ORIGINS as _CAPTURED_ORIGINS
@@ -467,6 +468,7 @@ class RelateDBMemoryProvider(_Base):
                     embedder = get_embedder(self._config.embedding_model)
                     self._embedder = embedder
                 self._store = RelateStore.open(self._config, embedding_dim=embedder.dim)
+                self._start_daily_prune(self._store)
             return self._store
 
     @property
@@ -501,6 +503,28 @@ class RelateDBMemoryProvider(_Base):
         if self._config is not None and self._embedder is None:
             self._embedder = get_embedder(self._config.embedding_model)
         self._scope = self._resolve_scope(kwargs.get("project"))
+
+    def _start_daily_prune(self, store: RelateStore) -> None:
+        """When a session first opens its store, close captured facts that are due, at most once a day (ADR-0024).
+
+        Runs in the background for a primary session and needs no Dream Mode. A failure is logged only.
+        """
+        config = self._config
+        if config is None or self._session_id is None or self._agent_context != "primary":
+            return
+        if not (config.capture_ttl_days or config.capture_max_open or (config.dream and config.capture_close_on_promotion)):
+            return
+
+        def _worker() -> None:
+            try:
+                _capture.prune_daily(store, config)
+            except Exception:
+                _LOG.warning("relatedb: the daily capture prune failed", exc_info=True)
+
+        thread = _spawn_bg(_worker, name="relatedb-capture-prune")
+        with self._sync_lock:
+            self._sync_threads = [t for t in self._sync_threads if t.is_alive()]
+            self._sync_threads.append(thread)
 
     def _resolve_scope(self, project: Any) -> str | None:
         """The session scope from explicit configuration only (ADR-0013).
@@ -754,6 +778,9 @@ class RelateDBMemoryProvider(_Base):
             return
         if not (user_content or "").strip() and not (assistant_content or "").strip():
             return
+        # ADR-0024: a trivial turn, a slash command or a very short one is neither an episode nor a fact.
+        if not _capture.should_capture(user_content, self._config.capture_min_chars, _is_trivial_prompt):
+            return
 
         store = self._ensure_store()
         embedder = self._embedder
@@ -776,9 +803,12 @@ class RelateDBMemoryProvider(_Base):
                     text=combined,
                     project=scope,
                 )
+                text = user_content.strip() or assistant_content.strip()
+                if self._is_repeat_capture(store, active_session, text):
+                    return  # the episode stays as provenance; an exact repeat adds no second fact
                 store.record_fact(
                     fact_id=f"f-{uid}",
-                    text=user_content.strip() or assistant_content.strip(),
+                    text=text,
                     slot=f"turn/{active_session}/{uid}",
                     valid_from=now,
                     recorded_at=now,
@@ -794,6 +824,17 @@ class RelateDBMemoryProvider(_Base):
         with self._sync_lock:
             self._sync_threads = [t for t in self._sync_threads if t.is_alive()]
             self._sync_threads.append(thread)
+
+    @staticmethod
+    def _open_captured_texts(store: RelateStore, session: str) -> list[str]:
+        """The texts of the open captured facts of one session (slots ``turn/<session>/`` and ``pre_compress/<session>/``)."""
+        texts: list[str] = []
+        for prefix in (f"turn/{session}/", f"pre_compress/{session}/"):
+            texts.extend(f["text"] or "" for f in store.open_facts_with_slot_prefix(prefix))
+        return texts
+
+    def _is_repeat_capture(self, store: RelateStore, session: str, text: str) -> bool:
+        return _capture.is_repeat(text, self._open_captured_texts(store, session))
 
     def _flag_duplicates(self, store: RelateStore, fact_id: str) -> None:
         """Link a freshly written fact to its near-duplicates; never fails the write."""
@@ -942,19 +983,34 @@ class RelateDBMemoryProvider(_Base):
             text=summary,
             project=self._scope,
         )
-        vec = embedder.embed_one(summary) if embedder is not None else None
-        store.record_fact(
-            fact_id=f"f-pc-{uid}",
-            text=summary_lines[0],
-            slot=f"pre_compress/{active_session}/{uid}",
-            valid_from=now,
-            recorded_at=now,
-            episode_id=f"ep-pc-{uid}",
-            embedding=vec,
-            origin="pre_compress",
-        )
-        if vec is not None:
-            self._flag_duplicates(store, f"f-pc-{uid}")
+        # ADR-0024: one captured fact per user message of the range that passes the capture rules.
+        seen = self._open_captured_texts(store, active_session)
+        index = 0
+        for message in messages:
+            content = message.get("content")
+            if message.get("role") != "user" or not isinstance(content, str):
+                continue
+            text = content.strip()
+            if not _capture.should_capture(text, self._config.capture_min_chars, _is_trivial_prompt):
+                continue
+            if _capture.is_repeat(text, seen):
+                continue
+            seen.append(text)
+            index += 1
+            vec = embedder.embed_one(text) if embedder is not None else None
+            fact_id = f"f-pc-{uid}-{index}"
+            store.record_fact(
+                fact_id=fact_id,
+                text=text,
+                slot=f"pre_compress/{active_session}/{uid}-{index}",
+                valid_from=now,
+                recorded_at=now,
+                episode_id=f"ep-pc-{uid}",
+                embedding=vec,
+                origin="pre_compress",
+            )
+            if vec is not None:
+                self._flag_duplicates(store, fact_id)
 
     def on_session_switch(self, new_session_id: str, *, reset: bool = False) -> None:
         if reset:

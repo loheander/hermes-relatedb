@@ -209,11 +209,11 @@ def retract_slot_step(world, slot, ts):
         'episode "{ep_id}" records fact "{fact_id}" about "{k1}", "{k2}", and "{k3}"'
     )
 )
-def record_zettel_fact(world, ep_id, fact_id, k1, k2, k3):
-    text = f"Zettelkasten link {fact_id}"
+def record_entity_fact(world, ep_id, fact_id, k1, k2, k3):
+    text = f"Entity link {fact_id}"
     world.store.record_episode(
         episode_id=ep_id,
-        session="s-zettel",
+        session="s-entity",
         kind="memory_write",
         at="2026-03-05T12:00:00Z",
         text=text,
@@ -222,7 +222,7 @@ def record_zettel_fact(world, ep_id, fact_id, k1, k2, k3):
     world.store.record_fact(
         fact_id=fact_id,
         text=text,
-        slot=f"zettel/{fact_id}",
+        slot=f"entity/{fact_id}",
         valid_from="2026-03-05T12:00:00Z",
         recorded_at="2026-03-05T12:00:00Z",
         episode_id=ep_id,
@@ -292,7 +292,7 @@ def fact_retracted(world, fact_id, valid_to, closed_at):
 
 @then("each shared entity key has exactly one Entity node with both facts attached")
 def shared_entities_converge(world):
-    for key in ("note_id:202611142237", "citation_key:ada2026", "project_slug:hermes-relatedb"):
+    for key in ("ticket:1234", "person:ada", "repo:my-service"):
         nodes = world.store.run("MATCH (e:Entity {key: $k}) RETURN count(e) AS c", k=key)
         assert nodes[0]["c"] == 1
         facts = world.store.run(

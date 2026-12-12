@@ -19,7 +19,7 @@ from typing import Any
 
 from . import capture as _capture
 from . import config as _config
-from .embedder import Embedder, get_embedder
+from .embedder import Embedder, chunk_text, get_embedder
 from .schema import CAPTURED_ORIGINS as _CAPTURED_ORIGINS
 from .schema import OBSERVATION_ORIGINS as _OBSERVATION_ORIGINS
 from .store import DECISION_SLOT_PREFIX, PATTERN_SLOT_PREFIX, RelateStore, visible_in_scope
@@ -790,6 +790,7 @@ class RelateDBMemoryProvider(_Base):
         now = _utc_now_iso()
         uid = uuid.uuid4().hex[:12]
         combined = f"User: {user_content}\nAssistant: {assistant_content}".strip()
+        shown = (user_content or "").strip() or (assistant_content or "").strip()
         scope = self._scope
 
         def _worker() -> None:
@@ -803,20 +804,20 @@ class RelateDBMemoryProvider(_Base):
                     text=combined,
                     project=scope,
                 )
-                text = user_content.strip() or assistant_content.strip()
-                if self._is_repeat_capture(store, active_session, text):
+                if self._is_repeat_capture(store, active_session, shown):
                     return  # the episode stays as provenance; an exact repeat adds no second fact
-                store.record_fact(
-                    fact_id=f"f-{uid}",
-                    text=text,
-                    slot=f"turn/{active_session}/{uid}",
-                    valid_from=now,
-                    recorded_at=now,
+                # ADR-0020: the vector embeds exactly the text the fact shows, the user's words
+                # (the assistant's only when the user said nothing); the reply stays in the episode.
+                self._record_captured(
+                    store,
+                    embedder,
+                    base_id=f"f-{uid}",
+                    slot_base=f"turn/{active_session}/{uid}",
+                    text=shown,
+                    now=now,
                     episode_id=f"ep-{uid}",
-                    embedding=embedder.embed_one(combined),
                     origin="turn",
                 )
-                self._flag_duplicates(store, f"f-{uid}")
             except Exception:
                 _LOG.warning("relatedb: capturing turn %s failed", uid, exc_info=True)
 
@@ -835,6 +836,44 @@ class RelateDBMemoryProvider(_Base):
 
     def _is_repeat_capture(self, store: RelateStore, session: str, text: str) -> bool:
         return _capture.is_repeat(text, self._open_captured_texts(store, session))
+
+    def _record_captured(
+        self,
+        store: RelateStore,
+        embedder: Embedder,
+        *,
+        base_id: str,
+        slot_base: str,
+        text: str,
+        now: str,
+        episode_id: str,
+        origin: str,
+    ) -> list[str]:
+        """Record ``text`` as captured facts whose vector embeds exactly the fact text (ADR-0020).
+
+        Text longer than the embedding window is split into chunks (``chunk_text``); each chunk is
+        a fact of the same episode, so no text is silently cut. The first keeps ``base_id`` and
+        ``slot_base``; later ones add ``-<n>`` and ``/<n>``.
+        """
+        chunks = [c.strip() for c in chunk_text(text)]
+        chunks = [c for c in chunks if c]
+        ids: list[str] = []
+        for n, chunk in enumerate(chunks):
+            fact_id = base_id if n == 0 else f"{base_id}-{n}"
+            slot = slot_base if n == 0 else f"{slot_base}/{n}"
+            store.record_fact(
+                fact_id=fact_id,
+                text=chunk,
+                slot=slot,
+                valid_from=now,
+                recorded_at=now,
+                episode_id=episode_id,
+                embedding=embedder.embed_one(chunk),
+                origin=origin,
+            )
+            self._flag_duplicates(store, fact_id)
+            ids.append(fact_id)
+        return ids
 
     def _flag_duplicates(self, store: RelateStore, fact_id: str) -> None:
         """Link a freshly written fact to its near-duplicates; never fails the write."""
@@ -983,7 +1022,11 @@ class RelateDBMemoryProvider(_Base):
             text=summary,
             project=self._scope,
         )
-        # ADR-0024: one captured fact per user message of the range that passes the capture rules.
+        if embedder is None:
+            return
+        # ADR-0021: each user message is its own fact and its own vector (the fact shows what it
+        # embeds); the joined range stays in the episode for provenance and Dream.
+        # ADR-0024: only messages that pass the capture rules, and no exact repeats.
         seen = self._open_captured_texts(store, active_session)
         index = 0
         for message in messages:
@@ -997,20 +1040,16 @@ class RelateDBMemoryProvider(_Base):
                 continue
             seen.append(text)
             index += 1
-            vec = embedder.embed_one(text) if embedder is not None else None
-            fact_id = f"f-pc-{uid}-{index}"
-            store.record_fact(
-                fact_id=fact_id,
+            self._record_captured(
+                store,
+                embedder,
+                base_id=f"f-pc-{uid}-{index}",
+                slot_base=f"pre_compress/{active_session}/{uid}-{index}",
                 text=text,
-                slot=f"pre_compress/{active_session}/{uid}-{index}",
-                valid_from=now,
-                recorded_at=now,
+                now=now,
                 episode_id=f"ep-pc-{uid}",
-                embedding=vec,
                 origin="pre_compress",
             )
-            if vec is not None:
-                self._flag_duplicates(store, fact_id)
 
     def on_session_switch(self, new_session_id: str, *, reset: bool = False) -> None:
         if reset:

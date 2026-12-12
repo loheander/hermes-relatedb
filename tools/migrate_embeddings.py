@@ -19,8 +19,8 @@ from typing import Any
 import relate
 
 from relatedb_memory.config import DEFAULT_EMBEDDING_MODEL
-from relatedb_memory.embedder import DEFAULT_EMBEDDING_DIM, Embedder, get_embedder
-from relatedb_memory.schema import ensure_schema, get_vector_index_dim
+from relatedb_memory.embedder import DEFAULT_EMBEDDING_DIM, MAX_EMBED_CHARS, Embedder, get_embedder
+from relatedb_memory.schema import CAPTURED_ORIGINS, ensure_schema, get_vector_index_dim
 from relatedb_memory.storage import connect_read_only
 
 
@@ -151,6 +151,78 @@ def migrate_store(
     )
 
 
+@dataclass(frozen=True)
+class CapturedReembedResult:
+    """Summary of re-embedding captured facts so each vector matches its shown text (ADR-0020)."""
+
+    db_path: Path
+    captured_count: int
+    updated_count: int
+    over_window: tuple[str, ...]
+    backup_path: Path | None
+    dry_run: bool
+
+
+def reembed_captured(
+    db_path: str | Path,
+    *,
+    embedder: Embedder | None = None,
+    model_name: str = DEFAULT_EMBEDDING_MODEL,
+    batch_size: int = 64,
+    backup: bool = True,
+    dry_run: bool = False,
+) -> CapturedReembedResult:
+    """Re-embed ``turn`` and ``pre_compress`` facts from their own text; the index is kept.
+
+    Facts whose text exceeds ``MAX_EMBED_CHARS`` cannot be split here (their episode would need
+    a new fact); their ids are returned in ``over_window`` so the cut is recorded.
+    """
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    path = Path(db_path).expanduser().resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"Store not found: {path}")
+
+    query = (
+        "MATCH (f:Fact) WHERE f.origin IN $origins "
+        "RETURN f.id AS id, f.text AS text ORDER BY f.id"
+    )
+    params = {"origins": sorted(CAPTURED_ORIGINS)}
+    if dry_run:
+        conn = connect_read_only(path)
+        try:
+            facts = [{"id": r["id"], "text": r["text"] or ""} for r in conn.execute(query, params)]
+        finally:
+            conn.close()
+    else:
+        backup_path = _create_backup(path) if backup else None
+        active = embedder if embedder is not None else get_embedder(model_name)
+        conn = relate.connect(str(path))
+        try:
+            facts = [{"id": r["id"], "text": r["text"] or ""} for r in conn.execute(query, params)]
+            dim = active.dim
+            for start in range(0, len(facts), batch_size):
+                chunk = facts[start : start + batch_size]
+                vectors = active.embed([item["text"] for item in chunk])
+                rows = [{"id": i["id"], "emb": v} for i, v in zip(chunk, vectors, strict=True)]
+                conn.execute(
+                    "UNWIND $rows AS row MATCH (f:Fact {id: row.id}) "
+                    "SET f.embedding = vector(row.emb, $dim, FLOAT32)",
+                    {"rows": rows, "dim": dim},
+                )
+        finally:
+            conn.close()
+    over = tuple(i["id"] for i in facts if len(i["text"]) > MAX_EMBED_CHARS)
+    return CapturedReembedResult(
+        db_path=path,
+        captured_count=len(facts),
+        updated_count=0 if dry_run else len(facts),
+        over_window=over,
+        backup_path=None if dry_run else backup_path,
+        dry_run=dry_run,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Re-embed an existing RelateDB memory store to a new embedding model/dimension.",
@@ -182,11 +254,33 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Report fact count and current vs. target index dimension without modifying the store.",
     )
+    parser.add_argument(
+        "--captured-only",
+        action="store_true",
+        help="Only re-embed captured (turn, pre_compress) facts from their shown text; keeps the index (ADR-0020).",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.captured_only:
+        res = reembed_captured(
+            args.db_path,
+            model_name=args.model,
+            batch_size=args.batch_size,
+            backup=args.backup,
+            dry_run=args.dry_run,
+        )
+        tag = "[dry-run] " if res.dry_run else ""
+        backup_note = f" backup={res.backup_path}" if res.backup_path else ""
+        print(
+            f"{tag}captured facts={res.captured_count} re-embedded={res.updated_count} "
+            f"over_window={len(res.over_window)}{backup_note}"
+        )
+        for fid in res.over_window:
+            print(f"  over window, not split: {fid}")
+        return 0
     result = migrate_store(
         args.db_path,
         model_name=args.model,

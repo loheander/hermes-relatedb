@@ -22,6 +22,42 @@ _MODEL_CACHE: dict[str, Any] = {}
 _EMBEDDER_CACHE: dict[str, FastEmbedEmbedder] = {}
 
 
+#: Longest text, in characters, embedded as one vector. ``bge-small-en-v1.5`` reads at most 512 tokens
+#: and silently drops the rest; 1200 characters stay under that even at about 2.5 characters per token
+#: (code, URLs, non-English text), so no captured text is cut (ADR-0020).
+MAX_EMBED_CHARS = 1200
+
+_BREAKS = ("\n\n", "\n", ". ", "? ", "! ", " ")
+
+
+def chunk_text(text: str, max_chars: int = MAX_EMBED_CHARS) -> list[str]:
+    """Split ``text`` into pieces of at most ``max_chars`` characters, preferring paragraph,
+    line, sentence and word boundaries. Concatenating the pieces gives ``text`` back; a text
+    that already fits is returned whole (empty text gives ``[]``).
+    """
+    if max_chars < 1:
+        raise ValueError(f"max_chars must be a positive integer, got {max_chars!r}")
+    if not text:
+        return []
+    pieces: list[str] = []
+    rest = text
+    while len(rest) > max_chars:
+        window = rest[:max_chars]
+        cut = 0
+        for sep in _BREAKS:
+            at = window.rfind(sep)
+            if at > max_chars // 2:
+                cut = at + len(sep)
+                break
+        if cut == 0:
+            cut = max_chars
+        pieces.append(rest[:cut])
+        rest = rest[cut:]
+    if rest:
+        pieces.append(rest)
+    return pieces
+
+
 @runtime_checkable
 class Embedder(Protocol):
     """Protocol implemented by local and test embedders."""

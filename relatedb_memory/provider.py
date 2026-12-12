@@ -1023,6 +1023,7 @@ class RelateDBMemoryProvider(_Base):
                 self._config.observation_share if self._config else _config.DEFAULT_OBSERVATION_SHARE
             ),
             pattern_share=self._pattern_share(),
+            scope=self._scope,
         )
         return json.dumps({"results": hits}, default=str)
 

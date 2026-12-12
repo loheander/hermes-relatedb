@@ -109,6 +109,32 @@ def test_recall_hides_other_scopes_and_unscoped_sees_no_decision(provider):
     assert texts(None) == set()
 
 
+def _tool_texts(provider, query, k=8):
+    import json
+
+    out = json.loads(provider.handle_tool_call("relatedb_recall", {"query": query, "k": k}))
+    return {h["text"] for h in out["results"]}
+
+
+def test_recall_tool_applies_the_session_scope_like_prefetch(tmp_path):
+    p = RelateDBMemoryProvider()
+    p.initialize("s", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=DIM), project="a")
+    try:
+        _decide(p, "a", "db", "Billing uses PostgreSQL 16")
+        _decide(p, "b", "db", "Billing uses MySQL")
+        query = "Billing uses PostgreSQL 16"
+        assert _tool_texts(p, query) == {"Billing uses PostgreSQL 16"}
+        prefetched = p.prefetch(query)
+        assert "PostgreSQL 16" in prefetched and "MySQL" not in prefetched
+    finally:
+        p.shutdown()
+
+
+def test_recall_tool_in_an_unscoped_session_sees_no_decision(provider):
+    _decide(provider, "a", "db", "Billing uses PostgreSQL 16")
+    assert _tool_texts(provider, "Billing uses PostgreSQL 16") == set()
+
+
 def test_other_scope_decisions_beyond_the_pool_do_not_crowd_out_the_sessions_own(provider):
     """ADR-0013: the scope filter runs before the pool size cap, not after it."""
     from relatedb_memory.store import RECALL_POOL_FACTOR, RECALL_POOL_MIN

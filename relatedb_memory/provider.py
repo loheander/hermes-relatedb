@@ -151,7 +151,7 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "about": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional entity keys (e.g. note_id, citation_key, project_slug).",
+                        "description": "Optional entity keys as 'type:value' (e.g. 'person:ada', 'repo:my-service'), identical across sessions.",
                     },
                     "valid_from": {"type": "string", "description": (
                             "Optional ISO-8601 date or timestamp (an offset is allowed) from which the fact is true; "

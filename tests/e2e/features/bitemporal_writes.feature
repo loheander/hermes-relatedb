@@ -33,9 +33,9 @@ Feature: Bi-temporal write path, slot supersession, and provenance
     And "relate/release-reviewer" is not in active slots
     And the slot-uniqueness invariant holds
 
-  Scenario: Shared Zettelkasten entity keys converge across episodes
+  Scenario: Shared entity keys converge across episodes
     Given an open bi-temporal store
-    When episode "ep-z1" records fact "fz1" about "note_id:202611142237", "citation_key:ada2026", and "project_slug:hermes-relatedb"
-    And episode "ep-z2" records fact "fz2" about "note_id:202611142237", "citation_key:ada2026", and "project_slug:hermes-relatedb"
+    When episode "ep-z1" records fact "fz1" about "ticket:1234", "person:ada", and "repo:my-service"
+    And episode "ep-z2" records fact "fz2" about "ticket:1234", "person:ada", and "repo:my-service"
     Then each shared entity key has exactly one Entity node with both facts attached
     And the slot-uniqueness invariant holds

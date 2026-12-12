@@ -95,6 +95,8 @@ def store_with_every_write_path(world):
         sources=["ep-1", "f1"], episodes=["ep-1"], recorded_at=T0,
         embedding=world.embedder.embed_one("Ada leads the team"),
     )
+    # the time of the last daily capture prune, kept on the store node (ADR-0024)
+    s.meta_set("capturePrunedAt", T0)
     # a summary episode that points back to the episode it summarises (ADR-0014)
     s.record_episode(
         episode_id="ep-summary", session="s1", kind="message", at=T0, text="Summary of ep-1", summarises=["ep-1"]

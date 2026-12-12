@@ -33,10 +33,12 @@ Feature: Memory graph schema contract
                                             episodes; retiredBy is the id of the
                                             explicit statement that retired it
                                             (ADR-0014)
-    Store    {id, revision}                 one node holding the store revision, a
+    Store    {id, revision, capturePrunedAt} one node holding the store revision, a
                                             counter that only grows; it is bumped by
                                             each write that adds or closes a fact
-                                            (ADR-0012)
+                                            (ADR-0012); capturePrunedAt is when the
+                                            daily capture prune last ran, and is
+                                            not a graph change (ADR-0024)
 
   Relationships
     (:Fact)-[:FROM]->(:Episode)             the episode a fact was recorded in (an
@@ -85,7 +87,7 @@ Feature: Memory graph schema contract
     And the "Episode" nodes have exactly the properties "at, id, kind, project, session, text"
     And the "Fact" nodes have exactly the properties "closedAt, embedding, id, kind, origin, recordedAt, retiredBy, revision, runId, slot, speaker, support, text, validFrom, validTo"
     And the "Observation" nodes have exactly the properties "embedding, id, kind, origin, recordedAt, revision, speaker, support, text, validFrom"
-    And the "Store" nodes have exactly the properties "id, revision"
+    And the "Store" nodes have exactly the properties "capturePrunedAt, id, revision"
 
   Scenario: The graph has exactly the documented relationship types and directions
     Given a store written through every write path

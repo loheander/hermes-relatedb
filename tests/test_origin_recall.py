@@ -79,11 +79,11 @@ def test_provider_writes_set_origin_and_prefetch_marks_it(tmp_path):
     p = RelateDBMemoryProvider()
     p.initialize("s1", hermes_home=str(tmp_path), embedder=FakeEmbedder(dim=4), agent_context="primary")
     try:
-        p.sync_turn("what is my editor?", "dunno")
+        p.sync_turn("what is my editor please?", "dunno")
         p.flush_sync()
         p.on_memory_write("add", "user", "editor is helix")
         p.handle_tool_call("relatedb_remember", {"text": "editor is helix", "slot": "pref/editor"})
-        p.on_pre_compress([{"role": "user", "content": "compress me"}])
+        p.on_pre_compress([{"role": "user", "content": "compress me because it is long"}])
         origins = {r["origin"] for r in p.store.run("MATCH (f:Fact) RETURN f.origin AS origin")}
         assert origins == {"turn", "memory_write", "remember", "pre_compress"}
         out = json.loads(p.handle_tool_call("relatedb_recall", {"query": "editor", "k": 8}))

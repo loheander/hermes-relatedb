@@ -195,6 +195,10 @@ def test_cli_dry_run_writes_nothing_then_dedupe_links(tmp_path, monkeypatch, cap
 
 def test_provider_flags_repeated_turns_and_respects_dedupe_off(tmp_path):
     from relatedb_memory.embedder import FakeEmbedder
+
+    class _SameVector(FakeEmbedder):
+        def embed_one(self, text: str) -> list[float]:
+            return super().embed_one("same")
     from relatedb_memory.provider import RelateDBMemoryProvider
 
     def run(home: Path, env: dict[str, str]) -> list[dict]:
@@ -204,9 +208,10 @@ def test_provider_flags_repeated_turns_and_respects_dedupe_off(tmp_path):
         os.environ.update(env)
         try:
             p = RelateDBMemoryProvider()
-            p.initialize("s1", hermes_home=str(home), embedder=FakeEmbedder(dim=4), agent_context="primary")
-            for _ in range(2):
-                p.sync_turn("same statement", "ok", session_id="s1")
+            p.initialize("s1", hermes_home=str(home), embedder=_SameVector(dim=4), agent_context="primary")
+            # an exact repeat adds no second fact (ADR-0024); two different texts that embed alike are flagged
+            for text in ("this is the first statement", "this is the second statement"):
+                p.sync_turn(text, "ok", session_id="s1")
                 p.flush_sync()
             out = json.loads(p.handle_tool_call("relatedb_recall", {"query": "same statement", "k": 8}))
             edges = p.store.run("MATCH ()-[r:DUPLICATE_OF]->() RETURN count(r) AS c")[0]["c"]

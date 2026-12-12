@@ -499,12 +499,12 @@ def test_concurrent_appends_from_threads_lose_nothing(tmp_path):
 
 
 def _capture_every_kind(p):
-    p.sync_turn("what is my editor?", "dunno")
+    p.sync_turn("what is my editor please?", "dunno")
     p.flush_sync()
     p.on_memory_write("add", "user", "editor is helix")
     p.handle_tool_call("relatedb_remember", {"text": "editor is helix", "slot": "pref/editor"})
     p.handle_tool_call("relatedb_correct", {"slot": "pref/editor", "text": "editor is vim"})
-    p.on_pre_compress([{"role": "user", "content": "compress me"}])
+    p.on_pre_compress([{"role": "user", "content": "compress me because it is long"}])
     p.on_delegation("task", "result", child_session_id="child")
 
 

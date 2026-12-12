@@ -33,6 +33,14 @@ DEFAULT_OBSERVATION_SHARE = 0.25
 DEFAULT_DEDUPE = True
 DEFAULT_DEDUPE_THRESHOLD = 0.92
 DEFAULT_MIRROR_BUILTIN_MEMORY = True
+#: Capture filter and prune (ADR-0024). A user text shorter than this is not captured; 0 switches the rule off.
+DEFAULT_CAPTURE_MIN_CHARS = 20
+#: Captured facts older than this many days are closed; 0 switches the rule off.
+DEFAULT_CAPTURE_TTL_DAYS = 30
+#: Close a captured fact once Dream has derived a fact from its episode (applies when ``dream`` is on).
+DEFAULT_CAPTURE_CLOSE_ON_PROMOTION = True
+#: Most captured facts kept open; the oldest are closed first. 0 switches the rule off.
+DEFAULT_CAPTURE_MAX_OPEN = 2000
 DEFAULT_DREAM = False
 DEFAULT_DREAM_INTERVAL_HOURS = 24.0
 DEFAULT_DREAM_MIN_IDLE_HOURS = 2.0
@@ -71,6 +79,10 @@ ENV_VARS = {
     "dedupe": "RELATEDB_DEDUPE",
     "dedupe_threshold": "RELATEDB_DEDUPE_THRESHOLD",
     "mirror_builtin_memory": "RELATEDB_MIRROR_BUILTIN_MEMORY",
+    "capture_min_chars": "RELATEDB_CAPTURE_MIN_CHARS",
+    "capture_ttl_days": "RELATEDB_CAPTURE_TTL_DAYS",
+    "capture_close_on_promotion": "RELATEDB_CAPTURE_CLOSE_ON_PROMOTION",
+    "capture_max_open": "RELATEDB_CAPTURE_MAX_OPEN",
     "dream": "RELATEDB_DREAM",
     "dream_interval_hours": "RELATEDB_DREAM_INTERVAL_HOURS",
     "dream_min_idle_hours": "RELATEDB_DREAM_MIN_IDLE_HOURS",
@@ -107,6 +119,10 @@ class RelateDBConfig:
     dedupe: bool = DEFAULT_DEDUPE
     dedupe_threshold: float = DEFAULT_DEDUPE_THRESHOLD
     mirror_builtin_memory: bool = DEFAULT_MIRROR_BUILTIN_MEMORY
+    capture_min_chars: int = DEFAULT_CAPTURE_MIN_CHARS
+    capture_ttl_days: int = DEFAULT_CAPTURE_TTL_DAYS
+    capture_close_on_promotion: bool = DEFAULT_CAPTURE_CLOSE_ON_PROMOTION
+    capture_max_open: int = DEFAULT_CAPTURE_MAX_OPEN
     dream: bool = DEFAULT_DREAM
     dream_interval_hours: float = DEFAULT_DREAM_INTERVAL_HOURS
     dream_min_idle_hours: float = DEFAULT_DREAM_MIN_IDLE_HOURS
@@ -194,6 +210,19 @@ def _parse_top_k(value: Any, key: str = "prefetch_top_k") -> int:
         raise ValueError(f"{key} must be a positive integer, got {value!r}") from None
     if number < 1:
         raise ValueError(f"{key} must be a positive integer, got {value!r}")
+    return number
+
+
+def _parse_count(value: Any, key: str) -> int:
+    """A whole number of zero or more; zero switches the rule off."""
+    if isinstance(value, bool):
+        raise ValueError(f"{key} must be a whole number of zero or more, got {value!r}")
+    try:
+        number = int(str(value).strip()) if not isinstance(value, int) else value
+    except ValueError:
+        raise ValueError(f"{key} must be a whole number of zero or more, got {value!r}") from None
+    if number < 0:
+        raise ValueError(f"{key} must be a whole number of zero or more, got {value!r}")
     return number
 
 
@@ -302,6 +331,10 @@ def resolve_config(
     dedupe_raw = pick("dedupe")
     dedupe_thr_raw = pick("dedupe_threshold")
     mirror_raw = pick("mirror_builtin_memory")
+    min_chars_raw = pick("capture_min_chars")
+    ttl_raw = pick("capture_ttl_days")
+    promo_raw = pick("capture_close_on_promotion")
+    max_open_raw = pick("capture_max_open")
     dream_raw = pick("dream")
     interval_raw = pick("dream_interval_hours")
     min_idle_raw = pick("dream_min_idle_hours")
@@ -344,6 +377,20 @@ def resolve_config(
             DEFAULT_MIRROR_BUILTIN_MEMORY
             if mirror_raw is None
             else _parse_bool(mirror_raw, "mirror_builtin_memory")
+        ),
+        capture_min_chars=(
+            DEFAULT_CAPTURE_MIN_CHARS if min_chars_raw is None else _parse_count(min_chars_raw, "capture_min_chars")
+        ),
+        capture_ttl_days=(
+            DEFAULT_CAPTURE_TTL_DAYS if ttl_raw is None else _parse_count(ttl_raw, "capture_ttl_days")
+        ),
+        capture_close_on_promotion=(
+            DEFAULT_CAPTURE_CLOSE_ON_PROMOTION
+            if promo_raw is None
+            else _parse_bool(promo_raw, "capture_close_on_promotion")
+        ),
+        capture_max_open=(
+            DEFAULT_CAPTURE_MAX_OPEN if max_open_raw is None else _parse_count(max_open_raw, "capture_max_open")
         ),
         dream=DEFAULT_DREAM if dream_raw is None else _parse_bool(dream_raw, "dream"),
         dream_interval_hours=(
@@ -416,6 +463,10 @@ _VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
     "dedupe": _parse_bool,
     "dedupe_threshold": lambda v, k: _parse_share(v, k),
     "mirror_builtin_memory": _parse_bool,
+    "capture_min_chars": _parse_count,
+    "capture_ttl_days": _parse_count,
+    "capture_close_on_promotion": _parse_bool,
+    "capture_max_open": _parse_count,
     "dream": _parse_bool,
     "dream_interval_hours": lambda v, k: _parse_hours(v, k, minimum_exclusive=True),
     "dream_min_idle_hours": lambda v, k: _parse_hours(v, k),

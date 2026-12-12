@@ -23,6 +23,10 @@ memory:
     embedding_model: BAAI/bge-small-en-v1.5
     prefetch_top_k: 8
     auto_extract: true
+    capture_min_chars: 20
+    capture_ttl_days: 30
+    capture_close_on_promotion: true
+    capture_max_open: 2000
     captured_share: 0.5
     observation_share: 0.25
     dedupe: true
@@ -54,6 +58,10 @@ An invalid value raises an error that names the setting, instead of silently fal
 | [`embedding_model`](#embedding_model) | `BAAI/bge-small-en-v1.5` | `RELATEDB_EMBEDDING_MODEL` | Recall |
 | [`prefetch_top_k`](#prefetch_top_k) | `8` | `RELATEDB_PREFETCH_TOP_K` | Recall |
 | [`auto_extract`](#auto_extract) | `true` | `RELATEDB_AUTO_EXTRACT` | Recall |
+| [`capture_min_chars`](#capture_min_chars) | `20` | `RELATEDB_CAPTURE_MIN_CHARS` | Capture |
+| [`capture_ttl_days`](#capture_ttl_days) | `30` | `RELATEDB_CAPTURE_TTL_DAYS` | Capture |
+| [`capture_close_on_promotion`](#capture_close_on_promotion) | `true` | `RELATEDB_CAPTURE_CLOSE_ON_PROMOTION` | Capture |
+| [`capture_max_open`](#capture_max_open) | `2000` | `RELATEDB_CAPTURE_MAX_OPEN` | Capture |
 | [`captured_share`](#captured_share) | `0.5` | `RELATEDB_CAPTURED_SHARE` | Recall |
 | [`observation_share`](#observation_share) | `0.25` | `RELATEDB_OBSERVATION_SHARE` | Recall |
 | [`dedupe`](#dedupe) | `true` | `RELATEDB_DEDUPE` | Recall |
@@ -103,7 +111,23 @@ How many facts are added to context before each turn. A positive integer.
 
 ### `auto_extract`
 
-Extract facts from conversation turns in the background. Set to `false` to record only what is written deliberately (`relatedb_remember`, built-in memory writes).
+Capture conversation turns in the background: each non-trivial primary turn becomes an episode and a captured fact holding what the user said. Capture does not extract meaning; Dream Mode derives typed facts from the episodes. Set to `false` to record only what is written deliberately (`relatedb_remember`, built-in memory writes). The `capture_*` settings below filter and prune what this records (ADR-0024).
+
+### `capture_min_chars`
+
+A turn whose stripped user text is shorter than this many characters creates no episode and no captured fact. A whole number from 0; `0` switches the length rule off. Independent of this setting, a turn that recall treats as trivial ("ok", "thanks", "got it") and a slash command are never captured, and an exact repeat (case and whitespace ignored) of an open captured fact of the same session keeps its episode but adds no second fact. Before Hermes compresses context, each user message of the range that passes the same rules becomes a captured fact. Use `relatedb_remember` for a short statement you want kept.
+
+### `capture_ttl_days`
+
+Close captured facts older than this many days. A whole number from 0; `0` never closes by age. Closing sets `validTo` and `closedAt` and deletes nothing: the fact and its episode stay, and `relatedb_as_of` still returns the fact for the time before. Pruning runs when a primary session first opens its store, at most once a day, and with `hermes relatedb-memory prune`; it needs no Dream Mode. `hermes relatedb-memory prune --dry-run` prints the facts that would be closed, each with its reason (`age`, `promoted` or `cap`), through a read-only connection and writes nothing.
+
+### `capture_close_on_promotion`
+
+Close a captured fact once Dream Mode has derived a fact (an observation, decision or pattern) that cites its episode or the fact itself. The derived fact carries the content with better typing and provenance. Takes effect only with `dream` on and only while the derived fact is open. Default `true`.
+
+### `capture_max_open`
+
+Keep at most this many captured facts open, closing the oldest first, after age and promotion have been applied. A whole number from 0; `0` turns the cap off. A closed fact also leaves its near-duplicate cluster, so `seen=N` stays correct.
 
 ### `captured_share`
 

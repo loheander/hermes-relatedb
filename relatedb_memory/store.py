@@ -913,6 +913,51 @@ class RelateStore:
 
         return self.submit(_op)
 
+    def close_facts(self, fact_ids: Sequence[str], *, valid_to: str, closed_at: str) -> list[str]:
+        """Close open facts by id without deleting anything; return the ids closed (ADR-0024).
+
+        One counted write. A closed fact leaves its ``DUPLICATE_OF`` cluster: every such edge to or
+        from it is removed, so ``seen=N`` of the cluster stays right. Facts already closed are skipped.
+        """
+        ids = sorted(set(fact_ids))
+        if not ids:
+            return []
+
+        def _op(conn: Any) -> list[str]:
+            open_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "MATCH (f:Fact) WHERE f.id IN $ids AND f.closedAt IS NULL RETURN f.id AS id", {"ids": ids}
+                )
+            ]
+            if not open_ids:
+                return []
+            revision = bump_revision(conn)
+            conn.execute(
+                "MATCH (f:Fact) WHERE f.id IN $ids AND f.closedAt IS NULL "
+                "SET f.validTo = $valid_to, f.closedAt = $closed_at, f.revision = $revision",
+                {"ids": open_ids, "valid_to": valid_to, "closed_at": closed_at, "revision": revision},
+            )
+            conn.execute("MATCH (s:Fact)-[r:DUPLICATE_OF]->(:Fact) WHERE s.id IN $ids DELETE r", {"ids": open_ids})
+            conn.execute("MATCH (:Fact)-[r:DUPLICATE_OF]->(t:Fact) WHERE t.id IN $ids DELETE r", {"ids": open_ids})
+            return sorted(open_ids)
+
+        return self.submit(_op)
+
+    def meta_get(self, key: str) -> str | None:
+        """A text note kept on the store node; not a graph change, so the revision does not move."""
+        rows = self.run("MATCH (s:Store {id: $id}) RETURN s[$key] AS value", id=STORE_NODE_ID, key=key)
+        return rows[0]["value"] if rows and rows[0]["value"] is not None else None
+
+    def meta_set(self, key: str, value: str) -> None:
+        """Set a text note on the store node (creating it at revision 0); the revision does not move."""
+        self.submit(
+            lambda conn: conn.execute(
+                "MERGE (s:Store {id: $id}) ON CREATE SET s.revision = 0 SET s[$key] = $value",
+                {"id": STORE_NODE_ID, "key": key, "value": value},
+            )
+        )
+
     def revision(self) -> int:
         """The store revision: the number of counted writes so far (ADR-0012)."""
         return self.submit(read_revision)

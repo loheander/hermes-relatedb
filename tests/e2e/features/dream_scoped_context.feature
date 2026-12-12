@@ -75,3 +75,25 @@ Feature: Scoped decisions and fresh-session context (Dream Mode, Phase 2a)
     Given a context size budget of 400 characters
     And a Dream Mode run that recorded 60 distinct decisions in project "project-a"
     Then the maintained context for project "project-a" is at most 400 characters
+
+  Scenario: A new session starts with its project's maintained context through the system prompt
+    Given a Dream Mode run that recorded the decision "Billing uses PostgreSQL 16" in project "project-a"
+    And a Dream Mode run that recorded the decision "Reports use Oracle" in project "project-b"
+    When a new session in project "project-a" starts
+    And a new session with no project starts
+    Then the starting prompt in project "project-a" contains "Billing uses PostgreSQL 16"
+    And the starting prompt in project "project-a" does not contain "Reports use Oracle"
+    And the starting prompt with no project does not contain "Billing uses PostgreSQL 16"
+    And the starting prompt with no project does not contain "Reports use Oracle"
+
+  Scenario: The starting prompt stays within the context size budget
+    Given a context size budget of 400 characters
+    And a Dream Mode run that recorded 60 distinct decisions in project "project-a"
+    When a new session in project "project-a" starts
+    Then the starting prompt in project "project-a" adds at most 400 characters of context
+
+  Scenario: With Dream Mode off a new session starts with the fixed prompt
+    Given a Dream Mode run that recorded the decision "Billing uses PostgreSQL 16" in project "project-a"
+    And Dream Mode is turned off
+    When a new session in project "project-a" starts
+    Then the starting prompt in project "project-a" is the fixed prompt

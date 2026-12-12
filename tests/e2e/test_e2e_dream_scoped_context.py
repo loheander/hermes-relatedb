@@ -50,6 +50,7 @@ def world(tmp_path, fake_ctx, monkeypatch):
         monkeypatch=monkeypatch,
         providers=[],
         answers={},
+        prompts={},
         proposals=[],
         episodes=0,
         baseline=None,
@@ -203,6 +204,17 @@ def fresh_session_without_project_asks(world, query):
     world.answers[None] = _provider(world, project=None).prefetch(query)
 
 
+@when(parsers.parse('a new session in project "{project}" starts'))
+def new_session_starts(world, project):
+    # system_prompt_block is the hook Hermes reads when it builds a session's system prompt (#135).
+    world.prompts[project] = _provider(world, project=project).system_prompt_block()
+
+
+@when("a new session with no project starts")
+def new_session_without_project_starts(world):
+    world.prompts[None] = _provider(world, project=None).system_prompt_block()
+
+
 @when("the user approves that proposal")
 def when_approves(world):
     _approve_first(world)
@@ -306,3 +318,35 @@ def llm_never_called(world):
 def context_within_budget(world, project, chars):
     context = _provider(world, project=project).dream_context()
     assert 0 < len(context) <= chars
+
+
+@then(parsers.parse('the starting prompt in project "{project}" contains "{text}"'))
+def prompt_contains(world, project, text):
+    assert text in world.prompts[project]
+
+
+@then(parsers.parse('the starting prompt in project "{project}" does not contain "{text}"'))
+def prompt_lacks(world, project, text):
+    assert text not in world.prompts[project]
+
+
+@then(parsers.parse('the starting prompt with no project does not contain "{text}"'))
+def prompt_without_project_lacks(world, text):
+    assert text not in world.prompts[None]
+
+
+@then(parsers.parse('the starting prompt in project "{project}" adds at most {chars:d} characters of context'))
+def prompt_context_within_budget(world, project, chars):
+    from relatedb_memory.provider import _STATIC_SYSTEM_PROMPT
+
+    prompt = world.prompts[project]
+    assert prompt.startswith(_STATIC_SYSTEM_PROMPT) and len(prompt) > len(_STATIC_SYSTEM_PROMPT)
+    context = _provider(world, project=project).dream_context()
+    assert 0 < len(context) <= chars and context in prompt
+
+
+@then(parsers.parse('the starting prompt in project "{project}" is the fixed prompt'))
+def prompt_is_fixed(world, project):
+    from relatedb_memory.provider import _STATIC_SYSTEM_PROMPT
+
+    assert world.prompts[project] == _STATIC_SYSTEM_PROMPT

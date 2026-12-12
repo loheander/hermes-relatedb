@@ -519,7 +519,24 @@ class RelateDBMemoryProvider(_Base):
         return self._config.project if self._config is not None else None
 
     def system_prompt_block(self) -> str:
-        return _STATIC_SYSTEM_PROMPT
+        """The fixed tool guidance, plus the maintained context of the session's project (ADR-0013).
+
+        Hermes reads this block when a session starts, so a fresh session starts with its project's
+        decisions and approved preferences within ``dream_context_chars``, however the first prompt
+        reads. With Dream Mode off, no project scope or an empty context, the block is the fixed text.
+        A failure to build the context is logged and leaves the fixed text.
+        """
+        config = self._config
+        if config is None or not config.dream or self._scope is None:
+            return _STATIC_SYSTEM_PROMPT
+        try:
+            context = self.dream_context()
+        except Exception:
+            _LOG.warning("relatedb: could not build the maintained context; using the fixed prompt", exc_info=True)
+            return _STATIC_SYSTEM_PROMPT
+        if not context:
+            return _STATIC_SYSTEM_PROMPT
+        return f"{_STATIC_SYSTEM_PROMPT}\n\nMaintained context for project {self._scope}:\n{context}"
 
     def _pattern_share(self) -> float:
         """The share of recall inferred patterns may fill: 0 unless Dream Mode and pattern inference are on (ADR-0014)."""

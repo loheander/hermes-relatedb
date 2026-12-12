@@ -227,7 +227,7 @@ With `refuse`:
 Limits: the guard relies on Hermes hook behaviour that is not a documented API, and was checked against Hermes v1.0.0 and the synchronous `complete_structured` path that Dream Mode uses. Hermes fires `pre_auxiliary_call` only for relayed calls, so a missing request record is not proof that nothing else was called.
 ### `dream_context_chars`
 
-The most characters (Unicode code points) of the maintained Dream context per scope, as returned by the provider's `dream_context()`. A positive integer. Over budget, the entries whose newest of `validFrom` and last recall is oldest are dropped first; the facts stay in the store (ADR-0013).
+The most characters (Unicode code points) of the maintained Dream context per scope, as returned by the provider's `dream_context()`, which `system_prompt_block()` gives every new session that has Dream Mode on and a project scope. A positive integer. Over budget, the entries whose newest of `validFrom` and last recall is oldest are dropped first; the facts stay in the store (ADR-0013).
 
 ### `project`
 

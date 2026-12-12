@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A new session starts with the maintained context of its project (#135, ADR-0013). With Dream Mode on and a project scope, `system_prompt_block()`, the hook Hermes reads when a session starts, now appends `dream_context()` (the scope's open decisions and approved preferences, within `dream_context_chars`) to the fixed tool guidance, so a project decision reaches a fresh session whatever its first prompt says. With Dream Mode off, no project scope or an empty context, the block is unchanged; decisions of other projects and pattern inferences never appear in it.
+
 ### Fixed
 
 - Agent tools validate their arguments and timestamps, and background failures are logged (#137). A missing or invalid `text`, `slot`, `query`, `on`, `k`, `about` or `params` returns a JSON error naming the argument instead of raising `KeyError` out of `handle_tool_call`; malformed JSON arguments and any unexpected handler failure also return a JSON error (and the failure is logged). `valid_from` and `on` accept a date or ISO-8601 timestamp with an offset, are normalised to UTC (`YYYY-MM-DDTHH:MM:SSZ`; a date means midnight UTC, a timestamp without an offset is read as UTC) before storing or comparing, and an invalid value is refused, so `relatedb_as_of` answers correctly for a date-only or offset `on`. `relatedb_recall`'s `k` is capped at 50. A failed prefetch or turn capture is logged at warning level with the exception, and `on_memory_write` logs and ignores an unknown action instead of raising `ValueError`.

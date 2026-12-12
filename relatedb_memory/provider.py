@@ -678,6 +678,15 @@ class RelateDBMemoryProvider(_Base):
 
         return scoped.approve_proposal(self, proposal_id)
 
+    def reject_dream_proposal(self, proposal_id: str) -> dict[str, Any]:
+        """Reject a pending ``USER.md`` proposal (ADR-0023): status ``rejected``, nothing written to ``USER.md``.
+
+        Raises ``KeyError`` for an unknown id and ``ValueError`` for an approved proposal.
+        """
+        from . import scoped
+
+        return scoped.reject_proposal(self, proposal_id)
+
     def dream_held_back(self) -> list[dict[str, Any]]:
         """The decisions strict provenance held back for review (ADR-0018), pending first.
 

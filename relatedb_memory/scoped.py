@@ -285,6 +285,36 @@ def approve_proposal(provider: Any, proposal_id: str) -> dict[str, Any]:
     return {"id": proposal_id, "target": USER_MD_TARGET, "text": text, "status": "approved"}
 
 
+def reject_proposal(provider: Any, proposal_id: str) -> dict[str, Any]:
+    """Mark a pending ``USER.md`` proposal rejected (ADR-0023). Nothing is written to ``USER.md``.
+
+    A rejected proposal is never listed as pending and is never proposed again: the pass finds its
+    text among the known proposals. Rejecting a rejected proposal changes nothing. Raises ``KeyError``
+    for an unknown id and ``ValueError`` for an approved proposal, whose text is already in ``USER.md``.
+    """
+    store: RelateStore = provider.store
+    rows = store.run(
+        "MATCH (p:ProfileProposal {id: $id}) WHERE p.target = $target RETURN p.text AS text, p.status AS status",
+        id=proposal_id,
+        target=USER_MD_TARGET,
+    )
+    if not rows:
+        raise KeyError(f"no USER.md proposal {proposal_id!r}")
+    text, status = rows[0]["text"], rows[0]["status"]
+    if status == "approved":
+        raise ValueError(f"USER.md proposal {proposal_id!r} is already approved")
+    if status == "pending":
+        rejected_at = _passes.now()
+        store.submit(
+            lambda conn: conn.execute(
+                "MATCH (p:ProfileProposal {id: $id}) WHERE p.status = 'pending' SET p.status = 'rejected', p.rejectedAt = $at",
+                {"id": proposal_id, "at": rejected_at},
+            )
+        )
+        status = "rejected"
+    return {"id": proposal_id, "target": USER_MD_TARGET, "text": text, "status": status}
+
+
 # -- maintained context --------------------------------------------------------
 
 

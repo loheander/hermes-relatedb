@@ -270,7 +270,19 @@ hermes plugins idle-tasks relatedb-memory # the idle tasks: last run, status, ne
 
 To rehearse the scheduled tasks without touching your memory, set `RELATEDB_DREAM_DRY_RUN=1` in the environment of the Hermes process. They then call the model and record a dry-run `DreamRun`, but write no fact, observation, pattern, proposal or checkpoint. This covers the pattern task too. To rehearse on a copy of the store, point `RELATEDB_DB_PATH` at the copy. Copy it with the same `relate-db` version that Hermes runs: relate-db 1.6 upgrades a store in place, and older versions cannot read it afterwards.
 
-**Check and undo a run.** `hermes relatedb-memory dream --status` shows the latest run and the model that answered. `hermes relatedb-memory dream --rollback <run-id>` closes the facts that run derived and keeps the history. Held-back decisions (strict provenance) and `USER.md` proposals are listed by `provider.dream_proposals()`; nothing reaches `USER.md` until you approve it.
+**Check and undo a run.** `hermes relatedb-memory dream --status` shows the latest run and the model that answered. `hermes relatedb-memory dream --rollback <run-id>` closes the facts that run derived and keeps the history. Nothing reaches `USER.md` until you approve it.
+
+**Review proposals.** `USER.md` profile proposals and, with `dream_strict_provenance` on, held-back decisions are reviewed with `hermes relatedb-memory proposals` (ADR-0023). It needs no running gateway and calls no model:
+
+```sh
+hermes relatedb-memory proposals list [--status pending|approved|rejected|all] [--show-decision] [--json]  # pending first
+hermes relatedb-memory proposals approve <id>...            # or: approve --all-pending [--kind profile|held-back]
+hermes relatedb-memory proposals reject <id>...             # a rejected USER.md proposal writes nothing and is not proposed again
+hermes relatedb-memory proposals reassign <held-back-id> --project <name>
+hermes relatedb-memory proposals approve-episode <episode-id>   # every pending held-back decision of one episode
+```
+
+Approving a profile proposal appends it to `USER.md` under the lock and mirrors it as an unscoped fact; approving it again changes nothing. A held-back item shows its label, and the model's proposed text only with `--show-decision`. Every result says where it landed: the `USER.md` path, or the `dream/<scope>/<topic>` slot. An unknown id exits non-zero with a message.
 
 **Cost and routing.** On a timeout, rate limit or server error Hermes may fall back to its `fallback_chain` or to the chat model, and the run report names the model that answered. To make a run fail instead, set `dream_fallback: refuse` (ADR-0016). See [CONFIGURATION.md](CONFIGURATION.md#dream_fallback).
 

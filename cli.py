@@ -389,6 +389,248 @@ def _rollback_dream(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- proposals (#128, ADR-0023) ---------------------------------------------------
+
+
+def _open_provider(args: argparse.Namespace) -> tuple[Any, bool]:
+    """The provider the review commands act through, and whether this call owns (and must shut down) it.
+
+    Like ``dream --task``, it builds a provider for the profile when the caller passed none. Review
+    calls no model, so it needs no plugin context and no running gateway.
+    """
+    import dataclasses
+
+    from relatedb_memory import dream
+    from relatedb_memory.provider import RelateDBMemoryProvider
+
+    provider = getattr(args, "_provider", None)
+    if provider is not None:
+        return provider, False
+    provider = RelateDBMemoryProvider()
+    provider.initialize("relatedb-cli", hermes_home=dream.hermes_home(), embedder=getattr(args, "_embedder", None))
+    if args.path:
+        provider._config = dataclasses.replace(provider.config, db_path=_resolve_store_path(args.path))
+    return provider, True
+
+
+def _review_items(provider: Any, show_decision: bool = False) -> list[dict[str, Any]]:
+    """Both review kinds in the shape of ``proposals list``; ``kind`` is ``profile`` or ``held-back``."""
+    from relatedb_memory import scoped
+
+    topics = {h["id"]: h["topic"] for h in provider.dream_held_back()}
+    user_md = str(scoped.user_md_path(provider.config.hermes_home))
+    items: list[dict[str, Any]] = []
+    for row in provider.dream_proposals():
+        if row.get("type") == "decision":
+            item = {
+                "id": row["id"], "kind": "held-back", "status": row["status"], "text": row["text"],
+                "reason": row["reason"], "cause": row["cause"], "scope": row["scope"],
+                "source_episode": row["source_episode"], "source_project": row["source_project"],
+                "lands_in": f"dream/{row['scope']}/{topics[row['id']]}" if row["scope"] else None,
+            }
+            if show_decision:
+                item["decision"] = row["decision"]
+        else:
+            item = {"id": row["id"], "kind": "profile", "status": row["status"], "text": row["text"], "lands_in": user_md}
+        items.append(item)
+    return items
+
+
+_STATUS_GROUPS = {
+    "pending": ("pending",),
+    "approved": ("approved", "reassigned"),
+    "rejected": ("rejected",),
+}
+
+
+def _emit(args: argparse.Namespace, payload: dict[str, Any], lines: list[str]) -> None:
+    if args.json:
+        print(json.dumps(payload, default=str, sort_keys=True))
+    else:
+        for line in lines:
+            print(line)
+
+
+def _message(exc: Exception) -> str:
+    return str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+
+
+def _cmd_proposals(args: argparse.Namespace) -> int:
+    try:
+        provider, owned = _open_provider(args)
+    except Exception as exc:
+        print(f"Could not open the memory store: {exc}", file=sys.stderr)
+        return 1
+    try:
+        return _PROPOSALS_ACTIONS[args.action](provider, args)
+    except (KeyError, ValueError) as exc:
+        print(_message(exc), file=sys.stderr)
+        return 1
+    finally:
+        if owned:
+            provider.shutdown()
+
+
+def _proposals_list(provider: Any, args: argparse.Namespace) -> int:
+    items = _review_items(provider, show_decision=args.show_decision)
+    if args.status != "all":
+        items = [i for i in items if i["status"] in _STATUS_GROUPS[args.status]]
+    lines: list[str] = []
+    for item in items:
+        lines.append(f"{item['status']:<9} {item['kind']:<9} {item['id']}  {item['text']}")
+        if item.get("decision") is not None:
+            lines.append(f"{'':<20}decision: {item['decision']}")
+    _emit(args, {"proposals": items}, lines or ["No proposals."])
+    return 0
+
+
+def _find_item(items: list[dict[str, Any]], item_id: str) -> dict[str, Any]:
+    for item in items:
+        if item["id"] == item_id:
+            return item
+    raise KeyError(f"no proposal or held back decision {item_id!r}")
+
+
+def _where(item: dict[str, Any], slot: str | None) -> str:
+    return f"USER.md ({item['lands_in']})" if item["kind"] == "profile" else f"slot {slot or item['lands_in']}"
+
+
+def _proposals_approve(provider: Any, args: argparse.Namespace) -> int:
+    items = _review_items(provider)
+    if args.all_pending:
+        if args.ids:
+            raise ValueError("give ids or --all-pending, not both")
+        chosen = [i for i in items if i["status"] == "pending" and args.kind in (None, i["kind"])]
+    elif args.ids:
+        chosen = [_find_item(items, i) for i in args.ids]
+    else:
+        raise ValueError("give at least one id, or --all-pending")
+    results: list[dict[str, Any]] = []
+    lines: list[str] = []
+    failed = False
+    for item in chosen:
+        entry: dict[str, Any] = {"id": item["id"], "kind": item["kind"]}
+        if item["kind"] == "held-back" and args.all_pending and item["scope"] is None:
+            entry.update(status="skipped", reason="names no project; reassign it")
+            lines.append(f"skipped   {item['id']}: it names no project; use `proposals reassign`")
+            results.append(entry)
+            continue
+        try:
+            if item["kind"] == "profile":
+                out = provider.approve_dream_proposal(item["id"])
+                changed = item["status"] == "pending"
+            else:
+                out = provider.approve_held_back(item["id"])
+                changed = True
+            slot = out.get("slot") or item["lands_in"]
+            entry.update(status=out["status"], changed=changed, lands_in=item["lands_in"] if item["kind"] == "profile" else slot)
+            verb = "approved" if changed else f"unchanged ({out['status']})"
+            lines.append(f"{verb} {item['id']} -> {_where(item, slot)}")
+        except (KeyError, ValueError) as exc:
+            failed = True
+            entry.update(status="error", error=_message(exc))
+            if not args.json:
+                print(f"error: {item['id']}: {entry['error']}", file=sys.stderr)
+        results.append(entry)
+    if not chosen:
+        lines.append("Nothing pending to approve.")
+    _emit(args, {"results": results}, lines)
+    return 1 if failed else 0
+
+
+def _proposals_reject(provider: Any, args: argparse.Namespace) -> int:
+    items = _review_items(provider)
+    chosen = [_find_item(items, i) for i in args.ids]
+    results: list[dict[str, Any]] = []
+    lines: list[str] = []
+    failed = False
+    for item in chosen:
+        entry: dict[str, Any] = {"id": item["id"], "kind": item["kind"]}
+        try:
+            if item["kind"] == "profile":
+                out = provider.reject_dream_proposal(item["id"])
+            else:
+                out = provider.reject_held_back(item["id"])
+            entry["status"] = out["status"]
+            lines.append(f"rejected  {item['id']}" + (" (USER.md is unchanged)" if item["kind"] == "profile" else ""))
+        except (KeyError, ValueError) as exc:
+            failed = True
+            entry.update(status="error", error=_message(exc))
+            if not args.json:
+                print(f"error: {item['id']}: {entry['error']}", file=sys.stderr)
+        results.append(entry)
+    _emit(args, {"results": results}, lines)
+    return 1 if failed else 0
+
+
+def _proposals_reassign(provider: Any, args: argparse.Namespace) -> int:
+    item = _find_item(_review_items(provider), args.id)
+    if item["kind"] != "held-back":
+        raise ValueError(f"{args.id!r} is a USER.md proposal; only a held back decision can be reassigned")
+    out = provider.reassign_held_back(args.id, args.project)
+    slot = f"dream/{out['target_scope']}/{out['topic']}"
+    _emit(args, {"results": [{"id": args.id, "kind": "held-back", "status": out["status"], "slot": slot}]},
+          [f"{out['status']} {args.id} -> slot {slot}"])
+    return 0
+
+
+def _proposals_approve_episode(provider: Any, args: argparse.Namespace) -> int:
+    outs = provider.approve_held_back_episode(args.episode_id)
+    if not outs:
+        raise ValueError(f"no pending held back decision naming a project for episode {args.episode_id!r}")
+    results = [
+        {"id": o["id"], "kind": "held-back", "status": o["status"], "slot": f"dream/{o['scope']}/{o['topic']}"}
+        for o in outs
+    ]
+    _emit(args, {"results": results}, [f"{r['status']} {r['id']} -> slot {r['slot']}" for r in results])
+    return 0
+
+
+_PROPOSALS_ACTIONS = {
+    "list": _proposals_list,
+    "approve": _proposals_approve,
+    "reject": _proposals_reject,
+    "reassign": _proposals_reassign,
+    "approve-episode": _proposals_approve_episode,
+}
+
+
+def _register_proposals(subparser: Any) -> None:
+    p = subparser.add_parser(
+        "proposals",
+        help="Review Dream Mode USER.md proposals and held back decisions: list, approve, reject, reassign",
+    )
+    actions = p.add_subparsers(dest="action", required=True)
+
+    def _common(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--path", default=None, help="Store path override")
+        sub.add_argument("--json", action="store_true", help="Print one JSON object with stable keys instead of text")
+        sub.set_defaults(_handler=_cmd_proposals)
+
+    p_list = actions.add_parser("list", help="List USER.md proposals and held back decisions, pending first")
+    p_list.add_argument("--status", choices=("pending", "approved", "rejected", "all"), default="pending")
+    p_list.add_argument(
+        "--show-decision", action="store_true",
+        help="Show the model's proposed text of held back items (otherwise only a label)",
+    )
+    _common(p_list)
+    p_approve = actions.add_parser("approve", help="Approve proposals by id, or every pending one")
+    p_approve.add_argument("ids", nargs="*", metavar="ID")
+    p_approve.add_argument("--all-pending", action="store_true", help="Approve every pending item")
+    p_approve.add_argument("--kind", choices=("profile", "held-back"), default=None, help="With --all-pending, only this kind")
+    _common(p_approve)
+    p_reject = actions.add_parser("reject", help="Reject proposals by id; a rejected USER.md proposal writes nothing")
+    p_reject.add_argument("ids", nargs="+", metavar="ID")
+    _common(p_reject)
+    p_reassign = actions.add_parser("reassign", help="Store a held back decision in a project of your choice")
+    p_reassign.add_argument("id", metavar="HELD_BACK_ID")
+    p_reassign.add_argument("--project", required=True, help="The project scope to store the decision in")
+    _common(p_reassign)
+    p_episode = actions.add_parser("approve-episode", help="Approve every pending held back decision of one episode")
+    p_episode.add_argument("episode_id", metavar="EPISODE_ID")
+    _common(p_episode)
+
+
 def _positive_int(raw: str) -> int:
     value = int(raw)
     if value < 1:
@@ -447,6 +689,7 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     p_cypher.add_argument("--path", default=None, help="Store path override")
     p_cypher.set_defaults(_handler=_cmd_cypher)
     _register_dream(subparser)
+    _register_proposals(subparser)
 
 
 def _dream_tasks() -> tuple[str, ...]:

@@ -131,7 +131,7 @@ def _script(world, *proposals):
 def _dream(world, *argv):
     import cli
 
-    code = cli.main(["dream", *argv], ctx=world.ctx, embedder=world.embedder, provider=_provider(world))
+    code = cli.main(["dream", "--task", "lifecycle", *argv], ctx=world.ctx, embedder=world.embedder, provider=_provider(world))
     assert code == 0
 
 

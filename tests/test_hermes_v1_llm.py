@@ -253,11 +253,8 @@ def test_dry_run_scoped_pass_reports_what_would_be_proposed(provider, ctx):
     assert _snapshot(provider)["facts"] == []
 
 
-def test_cli_dry_run_builds_the_context_when_the_host_passes_none(provider, ctx, monkeypatch, capsys):
+def _host_builds_context(monkeypatch, ctx):
     import cli
-
-    _episode(provider, "ep-1", "We chose Postgres")
-    ctx.script({"proposals": []})
 
     class RealPluginContext:  # what ``_ProviderCollector._plugin_context()`` builds: the full surface, with ``llm``
         llm = ctx.strict
@@ -266,10 +263,19 @@ def test_cli_dry_run_builds_the_context_when_the_host_passes_none(provider, ctx,
             return getattr(ctx, attr)
 
     monkeypatch.setattr(cli, "_hermes_context", lambda: RealPluginContext())
+
+
+def test_cli_dry_run_builds_the_context_when_the_host_passes_none(provider, ctx, monkeypatch, capsys):
+    import cli
+
+    _episode(provider, "ep-1", "We chose Postgres")
+    ctx.script(DECISION)
+    _host_builds_context(monkeypatch, ctx)
     code = cli.main(["dream", "--dry-run"], provider=provider)  # no ctx, as `hermes relatedb-memory dream` gets
     assert code == 0, capsys.readouterr()
     assert _snapshot(provider)["facts"] == []
-    assert [r["dry"] for r in _runs(provider)] == [True]
+    # The default is the scoped pass that the `relatedb-dream` idle task runs, not the ADR-0009 lifecycle (#134).
+    assert [(r["mode"], r["dry"]) for r in _runs(provider)] == [("scoped", True)]
 
 
 def test_cli_dream_fails_with_guidance_when_no_context_can_be_built(provider, monkeypatch, capsys):
@@ -287,3 +293,146 @@ def test_dry_run_scoped_pass_writes_no_profile_proposal(provider, ctx):
     assert out["outcome"] == "completed", out
     assert [a["result"] for a in out["applied"]] == ["would_create"]
     assert _snapshot(provider)["proposals"] == []
+
+
+# -- the command runs the scheduled tasks, dry runs included (#134) ----------------------------------
+
+
+def _pattern_seed(provider):
+    for i in (1, 2, 3):
+        _episode(provider, f"ep-{i}")
+        provider.store.record_observation(
+            observation_id=f"o{i}", text=f"observation o{i}", kind="statement", speaker="user", sources=[f"ep-{i}"],
+            episodes=[f"ep-{i}"], recorded_at=T0, embedding=provider.embedder.embed_one(f"observation o{i}"),
+        )
+
+
+PATTERN = {
+    "patterns": [{"scope": None, "topic": "answer-order", "text": "Tends to want the plan before code", "evidence": ["o1", "o2", "o3"]}],
+    "retire": [],
+}
+
+#: task name -> (idle task, seed, answers the model gives, modes of the DreamRuns it records)
+TASK_CASES = {
+    "scoped": (SCOPED, lambda p: _episode(p, "ep-1", "We chose Postgres"), [DECISION], ["scoped"]),
+    "maintenance": (MAINTENANCE, _seed, [OBSERVATION, CORRECTION], ["maintenance", "observations"]),
+    "patterns": ("relatedb-dream-patterns", _pattern_seed, [PATTERN], ["patterns"]),
+}
+
+
+def _dream_runs(provider):
+    rows = provider.store.run(
+        "MATCH (r:DreamRun) RETURN r.mode AS mode, r.dryRun AS dry, r.outcome AS outcome, r.proposals AS proposals, "
+        "r.applied AS applied ORDER BY r.mode"
+    )
+    return [{**r, "applied": json.loads(r["applied"]), "proposals": json.loads(r["proposals"])} for r in rows]
+
+
+def _stable(runs):
+    """What two runs of the same task over the same store must agree on."""
+    return [(r["mode"], r["dry"], r["outcome"], r["proposals"], [a.get("result") for a in r["applied"]]) for r in runs]
+
+
+@pytest.mark.parametrize("task", sorted(TASK_CASES))
+def test_cli_dry_run_and_idle_dry_run_of_a_task_record_the_same_run(provider, ctx, monkeypatch, task):
+    import cli
+    from relatedb_memory import dream
+
+    idle_name, seed, answers, modes = TASK_CASES[task]
+    seed(provider)
+    before = _snapshot(provider)
+    _host_builds_context(monkeypatch, ctx)
+
+    for answer in answers:
+        ctx.script(answer)
+    assert cli.main(["dream", "--task", task, "--dry-run"], provider=provider) == 0
+    from_cli = _dream_runs(provider)
+
+    monkeypatch.setenv("RELATEDB_DREAM_DRY_RUN", "1")
+    dream.register(ctx, provider)
+    for answer in answers:
+        ctx.script(answer)
+    assert ctx.real.fire_idle_task(idle_name).startswith("completed")
+    runs = provider.store.run("MATCH (r:DreamRun) RETURN r.id AS id")
+    assert len(runs) == 2 * len(modes)
+    assert sorted(r["mode"] for r in from_cli) == sorted(modes)
+    assert all(r["dry"] is True for r in _dream_runs(provider))
+    both = _dream_runs(provider)
+    half = len(both) // 2
+    # Same store, same model answer: the CLI run and the idle-task run record the same mode and proposals.
+    assert _stable(both[0::2]) == _stable(both[1::2]) and len(from_cli) == half
+    assert _snapshot(provider) == before
+
+
+def test_pattern_dry_run_calls_the_model_records_a_dry_run_and_writes_nothing_else(provider, ctx):
+    _pattern_seed(provider)
+    before = _snapshot(provider)
+    patterns_before = provider.dream_patterns(include_closed=True)
+    ctx.script(PATTERN)
+    out = patterns.run_pattern_pass(ctx, provider, dry_run=True)
+    assert out["outcome"] == "completed" and out["dry_run"] is True, out
+    assert [a["result"] for a in out["applied"]] == ["would_create"]
+    assert ctx.strict.blocks, "the model was called"
+    assert provider.dream_patterns(include_closed=True) == patterns_before == []
+    assert _snapshot(provider) == before
+    assert [(r["mode"], r["dry"]) for r in _runs(provider)] == [("patterns", True)]
+    # A real run afterwards sees the same input and writes the pattern.
+    ctx.script(PATTERN)
+    assert patterns.run_pattern_pass(ctx, provider)["outcome"] == "completed"
+    assert len(provider.dream_patterns()) == 1
+
+
+def test_pattern_dry_run_does_not_refresh_or_close_an_existing_pattern(provider, ctx):
+    _pattern_seed(provider)
+    ctx.script(PATTERN)
+    patterns.run_pattern_pass(ctx, provider)
+    provider.store.submit(lambda conn: conn.execute("MATCH (o:Observation {id: 'o3'}) SET o.closedAt = $t", {"t": T0}))
+    before = provider.dream_patterns(include_closed=True)
+    ctx.script({"patterns": [], "retire": []})
+    out = patterns.run_pattern_pass(ctx, provider, dry_run=True)
+    assert out["outcome"] == "completed", out
+    assert provider.dream_patterns(include_closed=True) == before  # support below the minimum would close it on a real run
+
+
+def test_the_pattern_idle_task_dry_runs_instead_of_skipping(provider, ctx, monkeypatch):
+    from relatedb_memory import dream
+
+    monkeypatch.setenv("RELATEDB_DREAM_DRY_RUN", "1")
+    _pattern_seed(provider)
+    dream.register(ctx, provider)
+    ctx.script(PATTERN)
+    report = ctx.real.fire_idle_task("relatedb-dream-patterns")
+    assert report.startswith("completed") and "wrote nothing" in report
+    assert provider.dream_patterns(include_closed=True) == []
+    assert [(r["mode"], r["dry"]) for r in _runs(provider)] == [("patterns", True)]
+
+
+def test_cli_task_choice_runs_each_scheduled_task_for_real(provider, ctx, monkeypatch):
+    import cli
+
+    _host_builds_context(monkeypatch, ctx)
+    _pattern_seed(provider)
+    ctx.script(PATTERN)
+    assert cli.main(["dream", "--task", "patterns"], provider=provider) == 0
+    assert len(provider.dream_patterns()) == 1
+    assert [(r["mode"], r["dry"]) for r in _runs(provider)] == [("patterns", False)]
+
+
+def test_cli_refuses_a_task_that_is_switched_off(provider, ctx, monkeypatch, capsys):
+    import cli
+
+    _host_builds_context(monkeypatch, ctx)
+    monkeypatch.setenv("RELATEDB_DREAM_PATTERNS", "0")
+    provider.initialize("s2", hermes_home=str(provider.config.hermes_home), embedder=provider.embedder)
+    assert cli.main(["dream", "--task", "patterns", "--dry-run"], provider=provider) == 1
+    assert "Pattern inference is off" in capsys.readouterr().err
+    assert _runs(provider) == []
+
+
+def test_cli_dream_help_names_each_task(capsys):
+    import cli
+
+    with pytest.raises(SystemExit):
+        cli.main(["dream", "--help"])
+    out = capsys.readouterr().out
+    assert all(name in out for name in ("scoped", "maintenance", "patterns", "relatedb-dream-patterns"))

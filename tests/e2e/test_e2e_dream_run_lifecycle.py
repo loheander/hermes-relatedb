@@ -154,7 +154,7 @@ def _latest_run(world):
 def _dream_cli(world, *argv):
     import cli
 
-    world.exit_code = cli.main(["dream", *argv], ctx=world.ctx, embedder=world.embedder)
+    world.exit_code = cli.main(["dream", "--task", "lifecycle", *argv], ctx=world.ctx, embedder=world.embedder)
 
 
 def _register(world):

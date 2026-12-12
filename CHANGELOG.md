@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-12
+
 ### Added
 
 - `tools/compare_capture_recall.py` (#149) compares captured-fact recall before and after ADR-0021 on a fixture store with the real `BAAI/bge-small-en-v1.5` embedder (`--embedder fake` runs offline as a smoke test only). With the real model: user-text queries 1.00 to 1.00, assistant-only queries surfacing the user's fact 1.00 to 0.06, text past the 512-token window 0.33 to 1.00.

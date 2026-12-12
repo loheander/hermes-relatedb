@@ -55,11 +55,11 @@ def test_assistant_only_match_does_not_return_the_users_message(tmp_path):
     p = _provider(tmp_path)
     try:
         reply = "Espresso machines are loud and need descaling."
-        p.sync_turn("what is my editor?", reply)
+        p.sync_turn("which editor do I use every day?", reply)
         p.flush_sync()
         # The user's words find the fact; the reply's words, which it does not show, do not.
-        by_user = json.loads(p.handle_tool_call("relatedb_recall", {"query": "what is my editor?", "k": 3}))
-        assert [h["text"] for h in by_user["results"]] == ["what is my editor?"]
+        by_user = json.loads(p.handle_tool_call("relatedb_recall", {"query": "which editor do I use every day?", "k": 3}))
+        assert [h["text"] for h in by_user["results"]] == ["which editor do I use every day?"]
         (fact,) = _facts(p)
         similarity = sum(a * b for a, b in zip(_vals(fact["vec"]), EMB.embed_query(reply), strict=True))
         assert similarity < 0.6
@@ -70,14 +70,14 @@ def test_assistant_only_match_does_not_return_the_users_message(tmp_path):
         p.shutdown()
 
 
-def test_assistant_text_is_shown_and_embedded_when_user_is_empty(tmp_path):
+def test_assistant_only_turn_captures_nothing(tmp_path):
+    # ADR-0024 capture rules: a turn with no user text is neither an episode nor a fact,
+    # so there is no assistant-only text to embed.
     p = _provider(tmp_path)
     try:
         p.sync_turn("  ", "Only the assistant spoke.")
         p.flush_sync()
-        (fact,) = _facts(p)
-        assert fact["text"] == "Only the assistant spoke."
-        assert _close(fact["vec"], EMB.embed_one(fact["text"]))
+        assert _facts(p) == []
     finally:
         p.shutdown()
 
@@ -121,13 +121,13 @@ def test_pre_compress_embeds_each_user_message_separately(tmp_path):
     try:
         p.on_pre_compress(
             [
-                {"role": "user", "content": "first user line"},
+                {"role": "user", "content": "first user line of the range"},
                 {"role": "assistant", "content": "assistant answer"},
-                {"role": "user", "content": "second user line"},
+                {"role": "user", "content": "second user line of the range"},
             ]
         )
         facts = _facts(p)
-        assert sorted(f["text"] for f in facts) == ["first user line", "second user line"]
+        assert sorted(f["text"] for f in facts) == ["first user line of the range", "second user line of the range"]
         assert {f["origin"] for f in facts} == {"pre_compress"}
         for fact in facts:
             assert _close(fact["vec"], EMB.embed_one(fact["text"]))

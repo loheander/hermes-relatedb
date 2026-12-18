@@ -361,3 +361,85 @@ def test_the_scheduled_step_moves_past_episodes_it_already_read(tmp_path, monkey
         assert len(ctx.llm.calls) == 2
     finally:
         p.shutdown()
+
+
+# -- the model sees the stored facts a correction may cite (#163) -------------------
+
+
+def _input_items(call):
+    import json
+
+    return [json.loads(b["text"]) for b in call.input]
+
+
+def test_a_correction_names_a_stored_fact_it_read_in_the_input_and_supersedes_it(provider_no_obs, ctx):
+    import json
+
+    _seed(provider_no_obs)
+    provider_no_obs.store.record_fact(  # another open fact, in another slot, that the correction must not touch
+        fact_id="f-other", text="Lives in Lund", slot="prefs/city", valid_from=T0, recorded_at=T0, episode_id="ep-1",
+        embedding=provider_no_obs.embedder.embed_one("Lives in Lund"),
+    )
+    dream.register(ctx, provider_no_obs)
+    real = ctx.llm.complete_structured
+
+    def model(**kwargs):
+        items = [json.loads(b["text"]) for b in kwargs["input"]]
+        target = next(i for i in items if i["type"] == "stored_fact" and "vim" in i["text"])
+        episode = next(i for i in items if i["type"] == "episode")
+        ctx.llm.script({"proposals": [{
+            "kind": "correction", "text": "Uses neovim", "source_episodes": [episode["id"]],
+            "corrects": [target["id"]], "certainty": "clear",
+        }]})
+        return real(**kwargs)
+
+    ctx.llm.complete_structured = model
+    assert ctx.fire_idle_task(TASK).startswith("completed")
+    assert _open_facts(provider_no_obs) == [("Lives in Lund", "prefs/city"), ("Uses neovim", "prefs/editor")]
+    closed = provider_no_obs.store.run("MATCH (f:Fact {id: 'f0'}) RETURN f.closedAt AS c, f.text AS t")
+    assert closed[0]["c"] is not None and closed[0]["t"] == "Uses vim", "the old version is kept and closed"
+
+
+def test_the_input_holds_the_episodes_then_only_the_open_stored_facts(provider_no_obs, ctx):
+    _seed(provider_no_obs)
+    store = provider_no_obs.store
+    store.record_fact(
+        fact_id="f-old", text="Uses nano", slot="prefs/old", valid_from=T0, recorded_at=T0, episode_id="ep-1",
+        embedding=provider_no_obs.embedder.embed_one("Uses nano"),
+    )
+    store.close_fact(fact_id="f-old", valid_to=T0, closed_at=T0)
+    dream.register(ctx, provider_no_obs)
+    ctx.llm.script({"proposals": []})
+    ctx.fire_idle_task(TASK)
+    items = _input_items(ctx.llm.calls[0])
+    assert [(i["type"], i["id"]) for i in items] == [("episode", "ep-1"), ("stored_fact", "f0")]
+    assert items[1] == {"id": "f0", "type": "stored_fact", "slot": "prefs/editor", "text": "Uses vim"}
+
+
+def test_a_correction_that_cites_an_episode_id_is_still_rejected_as_source_missing(provider_no_obs, ctx):
+    _seed(provider_no_obs)
+    dream.register(ctx, provider_no_obs)
+    ctx.llm.script({"proposals": [{
+        "kind": "correction", "text": "Uses neovim", "source_episodes": ["ep-1"], "corrects": ["ep-1"], "certainty": "clear",
+    }]})
+    ctx.fire_idle_task(TASK)
+    assert _open_facts(provider_no_obs) == [("Uses vim", "prefs/editor")]
+    (rejected,) = provider_no_obs.store.run("MATCH (r:DreamRun) RETURN r.rejected AS r")
+    assert "source_missing" in rejected["r"]
+
+
+def test_the_stored_facts_in_the_input_are_capped_and_masked(provider_no_obs, ctx, monkeypatch):
+    _seed(provider_no_obs)
+    store = provider_no_obs.store
+    key = "sk-" + "a1b2c3d4" * 4  # built here so no key-shaped literal sits in the source
+    store.record_fact(
+        fact_id="f-key", text=f"The key is {key}", slot="secrets/key", valid_from=T0,
+        recorded_at="2026-03-02T00:00:00Z", episode_id="ep-1", embedding=provider_no_obs.embedder.embed_one("key"),
+    )
+    monkeypatch.setattr(dream, "STORED_FACT_LIMIT", 1)
+    dream.register(ctx, provider_no_obs)
+    ctx.llm.script({"proposals": []})
+    ctx.fire_idle_task(TASK)
+    facts = [i for i in _input_items(ctx.llm.calls[0]) if i["type"] == "stored_fact"]
+    assert [f["id"] for f in facts] == ["f-key"], "the newest open fact only"
+    assert key not in facts[0]["text"] and "[MASKED]" in facts[0]["text"]

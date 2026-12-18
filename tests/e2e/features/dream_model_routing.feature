@@ -192,7 +192,7 @@ Feature: Dream Mode model routing and transparency
     And exactly 1 model request was made
     And a Dream run record is inspectable with outcome "failed"
 
-  Scenario: Only the episodes in the batch are sent, as quoted data
+  Scenario: Only the batch episodes and the open stored facts are sent, as quoted data
     Given the consolidation slot resolves to model "dream-small" from provider "dream-cloud"
     And the model returns one valid proposal
     When Dream Mode runs with a batch of 2 episodes
@@ -200,4 +200,4 @@ Feature: Dream Mode model routing and transparency
     And the model received the text of "ep-1" and "ep-2" as quoted data
     And the model did not receive the text of "ep-3"
     And the instructions to the model contain no episode text
-    And the model received no stored facts or entities beyond the proposal schema
+    And the model received the open stored fact as typed data and no entities

@@ -450,7 +450,13 @@ def instructions_hold_no_episode_text(world):
             assert text not in (call.instructions or "") and text not in (call.system_prompt or "")
 
 
-@then("the model received no stored facts or entities beyond the proposal schema")
-def model_received_no_store_content(world):
+@then("the model received the open stored fact as typed data and no entities")
+def model_received_open_fact_only(world):
+    """ADR-0025: the open facts a correction may cite are sent as ``stored_fact`` items, and nothing else of the store."""
     assert world.ctx.llm.calls
-    assert all(FACT_TEXT not in _all_text(call) for call in world.ctx.llm.calls)
+    for call in world.ctx.llm.calls:
+        items = [json.loads(b["text"]) for b in call.input]
+        facts = [i for i in items if i["type"] == "stored_fact"]
+        assert [(f["id"], f["slot"], f["text"]) for f in facts] == [("f1", "ada/employer", FACT_TEXT)]
+        assert {i["type"] for i in items} <= {"episode", "stored_fact"}
+        assert FACT_TEXT not in (call.instructions or "") and FACT_TEXT not in (call.system_prompt or "")

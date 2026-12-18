@@ -167,6 +167,6 @@ No pass exists where no candidate was good enough on these fixtures, but the fix
 - Document the recommendation in `CONFIGURATION.md` and the README privacy section.
 - ZDR gap: Dream Mode neither sets nor reports `auxiliary.relatedb_consolidation.extra_body.provider.zdr`.
 - ADR: amend ADR-0010 if the ZDR requirement for the openrouter route becomes a rule.
-- Consolidation input does not carry stored facts, so correction proposals cannot name the facts they correct.
+- Consolidation input did not carry stored facts, so correction proposals could not name the facts they correct (fixed in #163, ADR-0025; the models were not re-run).
 
 Run-time data: `docs/dream-model-comparison/results.json` (every call: status, tokens, cost, latency, serving provider, proposals) and `providers.json`. They contain only synthetic text and no credentials.

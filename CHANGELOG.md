@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `tools/compare_dream_models.py` (#158) compares `mistral-5-nano`, `mistral-5-flash` and `gpt-6-luna` over OpenRouter on the Dream pattern and consolidation passes, with synthetic fixtures in `tools/fixtures/dream_model_cases.json`, and the report `docs/dream-model-comparison.md`. It makes paid calls and needs `--run-paid` and `OPENROUTER_API_KEY`; it is not part of CI. Finding: the default Mistral endpoint on OpenRouter is not zero-data-retention, so `provider.zdr` has to be forced (Hermes `auxiliary.relatedb_consolidation.extra_body`).
+
 ## [1.5.0] - 2026-12-12
 
 ### Added

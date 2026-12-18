@@ -1,0 +1,112 @@
+{
+ "checked": "2026-12-18",
+ "models": {
+  "mistralai/mistral-5-nano": {
+   "exists": true,
+   "canonical_slug": "mistralai/mistral-5-nano-20261217",
+   "context_length": 1048576,
+   "prompt_usd_per_mtok": 0.041999999999999996,
+   "completion_usd_per_mtok": 0.12,
+   "endpoints": [
+    {
+     "provider": "Mistral",
+     "tag": "mistral/contributor",
+     "zdr": false,
+     "context_length": 1048576,
+     "prompt_usd_per_mtok": 0.041999999999999996,
+     "completion_usd_per_mtok": 0.12
+    },
+    {
+     "provider": "Mistral",
+     "tag": "mistral/zdr",
+     "zdr": true,
+     "context_length": 1048576,
+     "prompt_usd_per_mtok": 0.0525,
+     "completion_usd_per_mtok": 0.15
+    }
+   ]
+  },
+  "mistralai/mistral-5-flash": {
+   "exists": true,
+   "canonical_slug": "mistralai/mistral-5-flash-20261217",
+   "context_length": 1048576,
+   "prompt_usd_per_mtok": 0.08399999999999999,
+   "completion_usd_per_mtok": 0.24,
+   "endpoints": [
+    {
+     "provider": "Mistral",
+     "tag": "mistral/contributor",
+     "zdr": false,
+     "context_length": 1048576,
+     "prompt_usd_per_mtok": 0.08399999999999999,
+     "completion_usd_per_mtok": 0.24
+    },
+    {
+     "provider": "Mistral",
+     "tag": "mistral/zdr",
+     "zdr": true,
+     "context_length": 1048576,
+     "prompt_usd_per_mtok": 0.105,
+     "completion_usd_per_mtok": 0.3
+    }
+   ]
+  },
+  "openai/gpt-6-luna": {
+   "exists": true,
+   "canonical_slug": "openai/gpt-6-luna-20260922",
+   "context_length": 1050000,
+   "prompt_usd_per_mtok": 0.09999999999999999,
+   "completion_usd_per_mtok": 0.5,
+   "endpoints": [
+    {
+     "provider": "OpenAI",
+     "tag": "openai/flex",
+     "zdr": true,
+     "context_length": 1050000,
+     "prompt_usd_per_mtok": 0.049999999999999996,
+     "completion_usd_per_mtok": 0.25
+    },
+    {
+     "provider": "Google",
+     "tag": "google-vertex/global",
+     "zdr": false,
+     "context_length": 1050000,
+     "prompt_usd_per_mtok": 0.09999999999999999,
+     "completion_usd_per_mtok": 0.5
+    },
+    {
+     "provider": "Amazon Bedrock",
+     "tag": "amazon-bedrock/global",
+     "zdr": false,
+     "context_length": 1050000,
+     "prompt_usd_per_mtok": 0.09999999999999999,
+     "completion_usd_per_mtok": 0.5
+    },
+    {
+     "provider": "OpenAI",
+     "tag": "openai",
+     "zdr": true,
+     "context_length": 1050000,
+     "prompt_usd_per_mtok": 0.09999999999999999,
+     "completion_usd_per_mtok": 0.5
+    },
+    {
+     "provider": "Azure",
+     "tag": "azure",
+     "zdr": true,
+     "context_length": 1050000,
+     "prompt_usd_per_mtok": 0.09999999999999999,
+     "completion_usd_per_mtok": 0.5
+    },
+    {
+     "provider": "OpenAI",
+     "tag": "openai/fast",
+     "zdr": true,
+     "context_length": 1050000,
+     "prompt_usd_per_mtok": 0.19999999999999998,
+     "completion_usd_per_mtok": 1.0
+    }
+   ]
+  }
+ }
+}

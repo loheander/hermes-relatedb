@@ -210,6 +210,33 @@ auxiliary:
     # fallback_chain: [{provider: ..., model: ...}]   # optional
 ```
 
+#### Recommended model and zero data retention
+
+The spike in [docs/dream-model-comparison.md](docs/dream-model-comparison.md) (#158) compared `mistralai/mistral-5-nano`, `mistralai/mistral-5-flash` and `openai/gpt-6-luna` over OpenRouter. Its recommendation for the `relatedb_consolidation` slot is **`mistralai/mistral-5-nano`**, with `mistralai/mistral-5-flash` as the alternative if you want a margin (it tied nano on every measure at about twice the cost). `gpt-6-luna` was not recommended.
+
+Zero data retention (ZDR) is a property of the endpoint that serves the request, not of the model. On OpenRouter the default Mistral endpoint (`mistral/contributor`) is **not** ZDR; only `mistral/zdr` is, at about 25 percent higher price. Without forcing ZDR in the request, a Dream call may be served by a non-ZDR endpoint. To force it, pass the OpenRouter provider preferences through `extra_body`:
+
+```yaml
+auxiliary:
+  relatedb_consolidation:
+    provider: openrouter
+    model: mistralai/mistral-5-nano
+    base_url: https://openrouter.ai/api/v1
+    key_env: OPENROUTER_API_KEY
+    extra_body:
+      provider:
+        zdr: true
+        allow_fallbacks: false
+```
+
+Limits of this advice:
+
+- The plugin neither sets nor checks `extra_body`. `dream --status` does not show it, and the route checks of ADR-0010 and ADR-0016 do not look at it, so omitting it gives no warning. Reading Hermes v1.0.0 source shows `auxiliary.<task>.extra_body` is merged into the request; the spike sent the same body directly and did not exercise this path through Hermes end to end. Check your provider's activity log to confirm which endpoint served a call. The OpenRouter account-level ZDR setting is an alternative that was not checked.
+- A Hermes `fallback_chain` or main-model fallback can still send excerpts elsewhere; set [`dream_fallback`](#dream_fallback) to `refuse` (ADR-0016).
+- What was evaluated: the pattern pass (ADR-0014) and the consolidation pass (ADR-0009), on 20 small synthetic fixtures, 3 repeats, as dry runs with the model call made outside the Hermes `ctx.llm` facade. The fixtures were saturated, so they show that none of the models is unfit, not that nano beats flash.
+- What was not evaluated: observation extraction (ADR-0011) and scoped decisions (ADR-0013); no model is recommended for them. Store-level effects (supersession, retirement of stored facts, stale revisions) were skipped by the dry runs.
+- The evaluation ran before the lifecycle input included open stored facts (#163, ADR-0025, Proposed), so the models were not re-run on that input. In the evaluated input the models never saw stored fact ids, so their correction proposals could not be assessed.
+
 A run, a dry run and the scheduled task refuse before any model call, and record a `refused` `(:DreamRun)`, when the slot has no provider, no model, or is `auto`, or when a `custom` or `openrouter` provider has no `base_url` or credential (Hermes would otherwise answer with the chat model). `dream --status` shows the slot, the resolved provider and model and the configured `fallback_chain` without calling anything. On a timeout, rate limit or server error Hermes may still fall back to the `fallback_chain` or to the chat model, unless [`dream_fallback`](#dream_fallback) is `refuse`; the run report warns about that, and a run answered by a fallback records the answering `provider` and `model`, `fellBack` and the `intendedModel`. `dream` also takes `--path` (store), `--limit` (episodes per batch), `--timeout` (seconds per model attempt) and `--retries` (plugin retries of a transient failure on top of the Hermes `auxiliary.transient_retries`, default 0). See ADR-0010.
 
 #### Dry runs, the model gate and the `custom` label (#122)

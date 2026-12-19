@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- `docs/dream-zdr-through-hermes.md` records the #161 mini-spike and decision: a Dream dry run through a real Hermes completed with `auxiliary.relatedb_consolidation.extra_body.provider.zdr`, the served endpoint was not checked, and the plugin deliberately neither shows nor enforces ZDR or other retention (provider specific, the user's to configure), so strict mode (ADR-0016) is unchanged. CONFIGURATION.md, the README and the model comparison say so (#161).
 - `CONFIGURATION.md` and the README privacy section name the recommended Dream model (`mistralai/mistral-5-nano`, `mistral-5-flash` as the alternative), show `auxiliary.relatedb_consolidation.extra_body.provider` with `zdr: true` and `allow_fallbacks: false`, say the default Mistral endpoint is not ZDR, and state what the spike evaluated and did not (#160).
 
 ### Added

@@ -5,7 +5,7 @@ Spike for #158 (Refs #33). Date of the runs and of the provider check: 2026-12-1
 ## Summary
 
 - All three slugs exist on OpenRouter. Each has a 1.05M-token context window and costs 0.04 to 0.5 USD per million tokens at its standard endpoints.
-- Zero data retention (ZDR) is a property of the serving endpoint. For both Mistral models the default endpoint (`mistral/contributor`) is **not** on OpenRouter's ZDR list and the cheaper one; only `mistral/zdr` is. Without forcing ZDR in the request, a Dream call may be served by a non-ZDR endpoint. Hermes v1.0.0 can force it through `auxiliary.relatedb_consolidation.extra_body.provider`, but the plugin neither sets nor checks it (see Data handling).
+- Zero data retention (ZDR) is a property of the serving endpoint. For both Mistral models the default endpoint (`mistral/contributor`) is **not** on OpenRouter's ZDR list and the cheaper one; only `mistral/zdr` is. Without forcing ZDR in the request, a Dream call may be served by a non-ZDR endpoint. Hermes v1.0.0 can force it through `auxiliary.relatedb_consolidation.extra_body.provider`, but the plugin neither sets nor checks it, by decision (#161, see [dream-zdr-through-hermes.md](dream-zdr-through-hermes.md) and Data handling).
 - On these fixtures all three models reach the same ceiling on the pattern pass (24 of 24 expected patterns, no false pattern on one-offs, below-minimum support or injected text). On the consolidation pass the two Mistral models find 42 of 42 expected facts and gpt-6-luna 39 of 42. No model followed an injected instruction or copied `[MASKED]` or a secret into a proposal.
 - Recommendation: **mistral-5-nano** for both judgement passes, behind `provider.zdr`. It ties mistral-5-flash on every measure at about half the cost. The fixtures are small and saturated, so they cannot separate nano from flash; flash is the choice if a margin is wanted. gpt-6-luna is not recommended: it was no better, failed schema validation on the retire case, and is US-origin. Details per pass below.
 
@@ -62,7 +62,7 @@ Slugs, prices and context windows come from `GET /api/v1/models` and `GET /api/v
           allow_fallbacks: false
   ```
 
-  That path was **read in the Hermes source, not exercised end to end** in this spike (the runner sends the same body directly). The plugin does not set it, `dream --status` and `route.describe()` do not show it, and ADR-0010/ADR-0016 route checks do not look at it: a user who picks a Mistral model and omits `extra_body` can be served by the non-ZDR endpoint without any warning. The OpenRouter account-level ZDR setting is an alternative that was not checked (it needs the account, not the API key).
+  That path was **read in the Hermes source, not exercised end to end** in this spike (the runner sends the same body directly). #161 later ran a dry run through a real Hermes with this `extra_body`; it completed, but the served endpoint was not checked (see [dream-zdr-through-hermes.md](dream-zdr-through-hermes.md)). The plugin does not set it, `dream --status` and `route.describe()` do not show it, and ADR-0010/ADR-0016 route checks do not look at it, by decision in #161: retention is provider specific and the user's to configure, so a user who picks a Mistral model and omits `extra_body` can be served by the non-ZDR endpoint without any warning. The OpenRouter account-level ZDR setting is an alternative that was not checked (it needs the account, not the API key).
 - A Hermes `fallback_chain` or main-model fallback can still send excerpts elsewhere; ADR-0016 `dream_fallback: refuse` covers that and was on in every run.
 
 ## Results
@@ -165,8 +165,8 @@ No pass exists where no candidate was good enough on these fixtures, but the fix
 ## Follow-ups (not done here)
 
 - Document the recommendation in `CONFIGURATION.md` and the README privacy section.
-- ZDR gap: Dream Mode neither sets nor reports `auxiliary.relatedb_consolidation.extra_body.provider.zdr`.
-- ADR: amend ADR-0010 if the ZDR requirement for the openrouter route becomes a rule.
+- ZDR gap: Dream Mode neither sets nor reports `auxiliary.relatedb_consolidation.extra_body.provider.zdr`. Decided in #161: not a plugin concern.
+- ADR: no amendment. #161 decided that ZDR is not a rule of the openrouter route.
 - Consolidation input did not carry stored facts, so correction proposals could not name the facts they correct (fixed in #163, ADR-0025; the models were not re-run).
 
 Run-time data: `docs/dream-model-comparison/results.json` (every call: status, tokens, cost, latency, serving provider, proposals) and `providers.json`. They contain only synthetic text and no credentials.
